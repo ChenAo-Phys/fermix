@@ -23,7 +23,9 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
 ]
 # jax 0.7.1 is the first release exporting pallas.triton.load / .store, which the
-# kernels use for masked access; older jax cannot run them.
+# kernels use for masked access; older jax cannot run them. The float64 / complex128
+# kernels need jaxlib >= 0.9.2 (older Triton cannot lower float64 dots); below that
+# those dtypes take the generic path (api._F64_DOT_JAXLIB).
 dependencies = ["jax>=0.7.1", "numpy"]
 
 [project.optional-dependencies]

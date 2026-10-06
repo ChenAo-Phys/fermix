@@ -4,6 +4,7 @@ other backend the very same tests cover the generic XLA fallback (which fermix s
 automatically, with a FermixFallbackWarning)."""
 
 import math
+import warnings
 import numpy as np
 import pytest
 
@@ -363,8 +364,10 @@ def test_complex_conventions_match_jnp_linalg(dtype):
 def test_slogpf_grad(n, dtype):
     """n = 96 pads to N = 96, an odd multiple of 32: the skew R GEMM of the pf backward
     (64x64 tiles) then has edge tiles, which its mirrored stores must mask (a regression:
-    they were asserted away, so every n with N % 64 == 32 above 64 failed to trace)."""
-    Anon = randn((4, n, n), dtype)
+    they were asserted away, so every n with N % 64 == 32 above 64 failed to trace).
+    Own generator (worst condition number 191): the shared rng's draw depends on which
+    tests ran before (with -k f32 the float32 error here was 5e-4)."""
+    Anon = randn((4, n, n), dtype, np.random.default_rng(25))
     g = grad_real_sum(lambda a: slogpf(a)[1], jnp.asarray(Anon))
     S = 0.5 * skew(ref64(Anon))
     assert relerr(g, 0.5 * np.swapaxes(np.linalg.inv(S), -1, -2)) < rel_tol(dtype)
@@ -602,6 +605,60 @@ def test_cpu_fallback_warns_and_matches(dtype):
     # from the same unpadded factorisation, so the gradient is bit-identical.
     g2 = grad_real_sum(log_loss, Sd)
     assert np.array_equal(g2, g)
+
+
+@dtypes
+def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
+    """The Triton of jax <= 0.9.1 cannot lower float64 dots ("Failed to compile Triton
+    kernel"), so on such a jax float64 / complex128 take the generic path on a CUDA GPU
+    with a FermixFallbackWarning -- no pallas_call anywhere in the program, forward or
+    gradient -- while float32 / complex64 keep the kernels and do not warn. det then
+    runs its "xla" mode: cuSOLVER's batched LU (not a valid factorisation of exactly
+    singular matrices), with the gradient of a batch with an exact zero pivot from
+    _lu_masked. The device is faked as a GPU, so CPU runs check the same dispatch."""
+    from fermix import api
+
+    n = 64  # above every table's generic-by-size limit
+    gen = np.random.default_rng(19)
+    A = 0.5 * shifted((4, n, n), dtype, 2, gen)  # halved: det within float32 range
+    A[0, :, 3] = 0.0  # zero column: rank n-1, exact zero pivot
+    A[1, :, 0] = 0.0  # two zero columns: rank n-2
+    A[1, :, 1] = 0.0
+    S = skew(randn((3, n, n), dtype, gen))
+    x, s = jnp.asarray(A), jnp.asarray(S)
+    dx = jnp.asarray(randn(A.shape, dtype, gen))
+    wide = np.finfo(dtype).dtype == np.float64
+    monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
+    monkeypatch.setattr(api, "_JAXLIB", (0, 9, 1))
+    monkeypatch.setattr(api, "_TRITON_DISTS", {"jaxlib": "0.9.1"})
+    losses = [
+        (lambda a: slogdet(a)[1], x),
+        (det, x),
+        (lambda a: slogpf(a)[1], s),
+        (pf, s),
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for f, arg in losses:
+            loss_grad = jax.grad(lambda a: jnp.real(f(a)).sum())
+            assert ("pallas_call" in str(jax.make_jaxpr(loss_grad)(arg))) != wide
+        sp, lp = map(np.asarray, slogpf(s))
+        gp = grad_real_sum(lambda a: slogpf(a)[1], s)
+        gd = grad_real_sum(det, x)
+        primal, _ = jax.jvp(det, (x,), (dx,))
+        direct = det(x)
+    old = [w for w in caught if issubclass(w.category, FermixFallbackWarning)]
+    assert bool(old) == wide
+    assert all("jaxlib 0.9.1" in str(w.message) for w in old)
+    ref = [pf_ref64(m) for m in S]
+    assert_sign(sp, [r[0] for r in ref], dtype, log_tol(dtype, n))
+    assert np.max(np.abs(lp - [r[1] for r in ref])) < log_tol(dtype, n)
+    assert relerr(gp, 0.5 * np.linalg.inv(ref64(S)).swapaxes(-1, -2)) < rel_tol(dtype)
+    assert np.array_equal(np.asarray(direct), np.asarray(primal))
+    ref = np.stack([adjT64(a) for a in ref64(A)])
+    assert np.all(np.isfinite(gd)) and np.all(gd[1] == 0)
+    assert np.max(np.abs(gd - ref)) < rel_tol(dtype) * np.abs(ref).max()
+    assert relerr(gd[0], ref[0]) < rel_tol(dtype)
 
 
 # ------------------------------------------------------------ vmap

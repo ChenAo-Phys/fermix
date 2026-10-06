@@ -8,17 +8,17 @@ which is untracked and local to each checkout (`docs/` is reserved for the user-
 
 | file | contents |
 |---|---|
-| `src/fermix/api.py` | public functions, dtype/device check and `FermixFallbackWarning`, jitted dispatch |
+| `src/fermix/api.py` | public functions, dtype/device check, the jaxlib gate of the 64-bit kernels (`_F64_DOT_JAXLIB`) and `FermixFallbackWarning`, jitted dispatch |
 | `src/fermix/_field.py` | the scalar field of a call: `Field` (dtype, real component dtype, k = 1 or 2 components), `CVal` (a complex value as (re, im) real arrays with the kernels' arithmetic), the dtype-agnostic value ops (`where`, `vsum`, `abs1`, `mag`, `recip`, `unit`, `dot`, ...), ref access through component tuples (`ld` / `st` / `mld` / `mst`), and `_pcall` (pallas_call over logical arguments whose components are flattened) |
 | `src/fermix/_diff.py` | `custom_jvp` cores for the four functions (complex tangents per `jnp.linalg` conventions); `_det_gradT` (adjugate from the LU parts, det taken from the packed LU's own pivots); `_pf_grad_parts` (pf / slogpf gradients from the Parlett-Reid factors); `lax.platform_dependent` kernel/generic switch |
 | `src/fermix/_lu.py` | blocked LU kernels (inner panel, inter-panel update, U-row, trailing GEMM) and `_lu_core` (with `factors=True` export) |
 | `src/fermix/_pf.py` | blocked Parlett–Reid kernels (pair-step panel, lower-triangle mirrored update) and `_pf_core` |
 | `src/fermix/_inverse.py` | packed-LU assembly + diagonal-block kernels, sub-block GEMM kernel `_bgemm` (optional transposed operands), block-recursive inverse, `_permT`, `_lu_parts` |
 | `src/fermix/_pfinv.py` | pf / slogpf backward from the forward's Parlett-Reid factors (`_pf_core(factors=True)`): assembly of the block-LDLᵀ factor L̃ + 32×32 leaf inverses, `Y = L̃⁻¹` by the block-recursive inverse, one GEMM `R = Yᵀ D̃⁻¹ Y`, the stable Pfaffian adjugate (smallest pivot isolated by Sherman–Morrison, never divided by), `_perm2` scatter; `_pf_parts` |
-| `src/fermix/_fallback.py` | generic XLA `slogdet`, batched masked Parlett–Reid `slogpf`, `_lu_parts_generic`, `_pf_parts_generic` (the factors route in plain XLA) and the shared adjugate formula `_pf_adj_blocks` (all four dtypes) |
+| `src/fermix/_fallback.py` | generic XLA `slogdet`, batched masked Parlett–Reid `slogpf`, `_lu_parts_generic`, `_lu_masked` (an exact partial-pivoting LU in jax.numpy for singular batches), `_pf_parts_generic` (the factors route in plain XLA) and the shared adjugate formula `_pf_adj_blocks` (all four dtypes) |
 | `src/fermix/_poly.py` | explicit polynomials (det n ≤ 4, pf n ≤ 6) |
 | `src/fermix/_common.py` | launch parameters per architecture and dtype kind (`Tune`, `TUNES[arch][kind]`, `_derive`, `OVERRIDE`), row-tile layout cost model, register triangular inverses, padding helpers |
-| `tests/test_fermix.py` | pytest suite parametrized over the four dtypes (CUDA GPU: the kernels; any other backend: the generic path, ~2 min); it enables `jax_enable_x64` at import |
+| `tests/test_fermix.py` | pytest suite parametrized over the four dtypes (CUDA GPU: the kernels, the 64-bit ones only with jax >= 0.9.2; any other backend: the generic path, ~2 min); it enables `jax_enable_x64` at import |
 | `.github/workflows/` | CI: black + pyright (`lint.yml`), pytest on CPU / generic path (`tests.yml`) |
 | `benchmarks/` | untracked local tooling (gitignored like `CLAUDE.local.md`, so a fresh clone has none of it): `large_n.py` (n = 2048…8192 at small B: forward + gradient vs cuSOLVER, compile times), `bench.py` (forward + gradient timings vs `jnp.linalg.slogdet` and the in-repo generic `_slogpf_generic`; no external baselines), `tune.py` (one-knob-at-a-time `Tune` sweeps, interleaved A/B timing, result check), `sweep_n.py` (forward n-sweep tables per dtype, markdown output), `compile_probe.py` / `compile_kernels.py` / `lower_profile.py` (compile-time breakdowns; these take `--dtype f32,f64,c64,c128`), `vmap_bench.py` (batched vs `jax.vmap`ped forward and gradient per function / dtype / n, with a result check), `plot_benchmark.py` (reads the n-sweep tables of `benchmark_data.md` and writes the README figures into the tracked `plots/`) |
 | `CLAUDE.local.md` | untracked local notes: kernel status, measured performance/accuracy, dead ends, Pallas/Triton/XLA gotchas |
@@ -85,6 +85,14 @@ Origin: the kernels were developed as `Hubbard_Next_Neighbor_SC/project/fast_lin
   6144 on Hopper, complex64 above 6144; float32 never); det takes its "small" mode there, whose gradient reruns the
   kernels only for a batch with an exact zero pivot. The thresholds come from saturating-batch sweeps; like every
   dispatch they depend on n and dtype only, never on B. slogpf / pf have no library path and always use kernels.
+- **float64 / complex128 need jax >= 0.9.2.** The Triton of jax <= 0.9.1 (jaxlib and the CUDA PJRT plugin) cannot
+  lower any float64 `tt.dot` ("Unsupported MMA instruction for the given mma type" -> "Failed to compile Triton
+  kernel"; no precision setting avoids it). Below `api._F64_DOT_JAXLIB` (the oldest of jaxlib and the installed
+  `jax-cuda1x-pjrt`) `_use_kernels` warns and the 64-bit kinds take the generic path, with **no `pallas_call`
+  anywhere in the program** (a never-taken cond branch is still compiled); det runs its "xla" mode there, whose
+  zero-pivot gradient comes from `_fallback._lu_masked` (cuSOLVER's batched getrf is not a valid LU of singular
+  matrices and the kernels cannot run). Test: `test_old_jaxlib_64bit_kinds_fall_back` (fakes the GPU and the
+  version, so CPU CI runs it); CI also runs the CPU suite at the floor jax 0.7.1.
 - Any kernel change: re-run the full suite at small batch **and** check a B = 4096 case — cross-program hazards in
   in-place grid kernels only show up at large batch.
 - **Two regimes, one kernel body.** Up to `Tune.latency_min_n` (1024) the kernels run the tuned *throughput*

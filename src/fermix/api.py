@@ -3,11 +3,14 @@ GPUs for float32 / float64 / complex64 / complex128, a generic XLA implementatio
 a warning) elsewhere."""
 
 import functools
+import importlib.metadata
+import re
 import warnings
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
+from jaxlib.version import __version__ as _jaxlib_version
 from ._common import _tune
 from ._diff import _det_diff, _pf_diff, _slogdet_diff, _slogpf_diff
 from ._field import KINDS, Field
@@ -16,9 +19,39 @@ _DET_STATIC = ("prec", "unroll_steps", "block", "fast")
 _PF_STATIC = ("prec", "skew_symmetrize", "upd_warps", "fast")
 
 
+def _version_tuple(v):
+    """(major, minor, patch) of a version string ("0.9.2.dev2026..." -> (0, 9, 2)),
+    None if it does not start with a number."""
+    m = re.match(r"[0-9]+(?:\.[0-9]+)*", v)
+    return tuple(int(x) for x in m.group(0).split(".")[:3]) if m else None
+
+
+def _triton_dists():
+    """{name: version} of jaxlib and of the installed CUDA PJRT plugins: the plugin
+    carries the XLA (and Triton) that compiles the kernels, and only the jax[cuda12] /
+    jax[cuda13] extras keep it in step with jaxlib."""
+    out = {"jaxlib": _jaxlib_version}
+    for name in ("jax-cuda12-pjrt", "jax-cuda13-pjrt"):
+        try:
+            out[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return out
+
+
+# Triton up to jax 0.9.1 cannot lower any float64 dot ("Unsupported MMA instruction for
+# the given mma type"), which every float64 / complex128 kernel with a block update or
+# GEMM needs; those dtypes take the generic path there. The oldest of jaxlib and the
+# plugins decides.
+_F64_DOT_JAXLIB = (0, 9, 2)
+_TRITON_DISTS = _triton_dists()
+_versions = filter(None, map(_version_tuple, _TRITON_DISTS.values()))
+_JAXLIB = min(_versions, default=_F64_DOT_JAXLIB)
+
+
 class FermixFallbackWarning(UserWarning):
-    """The fast Pallas kernels do not apply (device); the generic XLA implementation
-    is used."""
+    """The fast Pallas kernels do not apply (device, or a float64 / complex128 input
+    with jaxlib < 0.9.2); the generic XLA implementation is used."""
 
 
 def _prep(a):
@@ -31,17 +64,25 @@ def _prep(a):
     return a
 
 
-def _use_kernels(a):
-    """True when the Pallas kernels apply (a CUDA GPU); otherwise warn and return
-    False. For traced inputs (inside jit/grad) only the default device is visible; a
-    committed CPU array reaching such a call still runs the generic path (the kernel
-    branch is selected at lowering time), just without the warning -- use
-    ``jax.default_device`` to make the intent explicit."""
+def _platforms(a):
+    """The platforms ``a`` lives on. For traced inputs (inside jit/grad) only the
+    default device is visible (a Device, a platform name such as "cpu", or None)."""
     if isinstance(a, Tracer) or not isinstance(a, jax.Array):
-        dev = jax.config.jax_default_device  # traced: only the default device is known
-        platforms = {dev.platform if dev is not None else jax.default_backend()}
-    else:
-        platforms = {d.platform for d in a.devices()}
+        dev = jax.config.jax_default_device
+        if dev is None:
+            return {jax.default_backend()}
+        return {dev if isinstance(dev, str) else dev.platform}
+    return {d.platform for d in a.devices()}
+
+
+def _use_kernels(a, stacklevel=3):
+    """True when the Pallas kernels apply (a CUDA GPU, and jaxlib >= 0.9.2 for the
+    float64 / complex128 kernels); otherwise warn and return False. A committed CPU
+    array reaching a traced call still runs the generic path (the kernel branch is
+    selected at lowering time), just without the warning -- use
+    ``jax.default_device`` to make the intent explicit. stacklevel: of the warning,
+    pointing at the caller of the public function."""
+    platforms = _platforms(a)
     if platforms != {"gpu"}:
         plat = "/".join(sorted(platforms))
         msg = (
@@ -49,7 +90,17 @@ def _use_kernels(a):
             "back to the generic XLA implementation (LU / Parlett-Reid in jax.numpy; "
             "same results and singular-safe gradients, but much slower)."
         )
-        warnings.warn(msg, FermixFallbackWarning, stacklevel=3)
+        warnings.warn(msg, FermixFallbackWarning, stacklevel=stacklevel)
+        return False
+    if Field(a.dtype).real == jnp.float64 and _JAXLIB < _F64_DOT_JAXLIB:
+        dists = ", ".join(f"{k} {v}" for k, v in _TRITON_DISTS.items())
+        msg = (
+            f"fermix: the Triton of {dists} cannot compile the float64 dot products "
+            f"of the {a.dtype} kernels (jax >= 0.9.2 can) -- falling back to the "
+            "generic XLA implementation (LU / Parlett-Reid in jax.numpy, much "
+            'slower). Upgrade with pip install -U "jax[cuda12]" (or cuda13).'
+        )
+        warnings.warn(msg, FermixFallbackWarning, stacklevel=stacklevel)
         return False
     return True
 
@@ -60,7 +111,7 @@ def _lu_kernels(a):
     launch-bound, or n > lu_generic_above_n, where the wide kinds' register panels
     spill -- cuSOLVER's LU through jax.numpy is faster and the generic path is used
     deliberately, without the fallback warning). det has its own dispatch, _det_mode."""
-    fast = _use_kernels(a)  # warns off-GPU whatever n
+    fast = _use_kernels(a, 4)  # warns off-GPU whatever n
     return fast and not _generic_by_size(a)
 
 
@@ -80,8 +131,12 @@ def _det_mode(a):
     gradient run cuSOLVER's batched LU as slogdet's small-n path does, and the kernels
     are only launched for a batch that contains an exact zero pivot, because cuSOLVER's
     batched getrf is not a valid factorisation there (P A != L U) while det's adjugate
-    gradient needs one)."""
-    fast = _use_kernels(a)  # warns off-GPU whatever n
+    gradient needs one). "xla": as "small" on a CUDA GPU whose kernels cannot run
+    (float64 / complex128 on jaxlib < 0.9.2, with the warning), the zero-pivot batch
+    refactorised by an LU in jax.numpy instead."""
+    fast = _use_kernels(a, 4)  # warns off-GPU whatever n
+    if not fast and _platforms(a) == {"gpu"}:
+        return "xla"
     t = _tune(Field(a.dtype).kind)
     n = a.shape[-1]
     if fast and (n <= t.det_generic_max_n or n > t.lu_generic_above_n):
@@ -157,7 +212,9 @@ def slogdet(a, *, prec=None, unroll_steps=None, block=None):
     float64 / complex64 depending on the GPU -- cuSOLVER's LU through jax.numpy is
     used instead: the same generic path other devices fall back to, there with a
     :class:`FermixFallbackWarning`, with the same singular-safe gradients); other dtypes
-    raise TypeError. prec: the block-GEMM algorithm, "tf32x3" (tensor cores,
+    raise TypeError. float64 / complex128 need jax >= 0.9.2 (older Triton cannot
+    compile float64 dots): with older jax they take the generic path too, with the
+    warning. prec: the block-GEMM algorithm, "tf32x3" (tensor cores,
     fp32-level accuracy; the default for float32 / complex64) or "ieee" (exact fp32
     FMA; the only choice, and the default, for float64 / complex128, whose updates
     run in IEEE fp64). block: outer LU block size 32 / 64 / 128 (default: the
@@ -206,7 +263,8 @@ def det(a, *, prec=None, unroll_steps=None, block=None):
     an exact factorisation of singular inputs, which cuSOLVER's batched LU does not
     provide: where slogdet takes the generic cuSOLVER path (small and very large n,
     see there) det uses it for the forward and the regular gradient too, but reruns
-    the gradient through the kernels for a batch containing an exact zero pivot.
+    the gradient through the kernels for a batch containing an exact zero pivot
+    (through a slow LU in jax.numpy for float64 / complex128 with jax < 0.9.2).
     """
     a = _prep(a)
     return _det(a, prec, unroll_steps, _check_block(block), _det_mode(a))

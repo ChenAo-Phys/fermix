@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from ._fallback import (
+    _lu_masked,
     _lu_parts_generic,
     _pairwise,
     _pf_parts_generic,
@@ -246,23 +247,31 @@ def _det_gradT(invT, LU, g0, zero, n, fld):
     return lax.cond(batch_any(m >= 1), singular, lambda _: regular, None)
 
 
-def _det_small_gradT(A, n, fld, prec, unroll_steps, block):
-    """det's gradient in the "small" mode (api._det_mode): (det, G) with det from the
-    generic LU (the forward's own value) and G = adj(A)^T from the same LU, except
-    for a batch with an exact zero pivot, where cuSOLVER's batched getrf is not a
-    valid factorisation and the kernels' LU is used for G instead (the primal is the
-    same exact 0 either way)."""
+def _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels):
+    """det's gradient in the "small" and "xla" modes (api._det_mode): (det, G) with
+    det from the generic LU (the forward's own value) and G = adj(A)^T from the same
+    LU, except for a batch with an exact zero pivot, where cuSOLVER's batched getrf is
+    not a valid factorisation and G comes from an exact LU instead (the primal is the
+    same exact 0 either way): the kernels' LU ("small") or, where the kernels cannot
+    run ("xla": float64 / complex128 on jaxlib < 0.9.2), _lu_masked."""
     b = _lu_block(n, _tune(fld.kind)) if block is None else block
-    N = -(-n // b) * b
+    N = -(-n // b) * b if kernels else n
     sign, logabs, invT, LU, g0, zero = _lu_parts_generic(A, N, False)
     d = sign * jnp.exp(logabs)
     G_gen = _det_gradT(invT, fld.split(LU), g0, zero, n, fld)
 
-    def kernels(A):
+    def kernel_lu(A):
         parts = _lu_parts(fld.split(A), n, fld, prec, unroll_steps, block, False)
         return _det_gradT(*parts[2:], n, fld)
 
-    exact = lambda A: _on_cuda(A, kernels, lambda A: G_gen)
+    def masked_lu(A):
+        parts = _lu_parts_generic(A, n, False, _lu_masked)
+        return _det_gradT(parts[2], fld.split(parts[3]), *parts[4:], n, fld)
+
+    if kernels:
+        exact = lambda A: _on_cuda(A, kernel_lu, lambda A: G_gen)
+    else:
+        exact = masked_lu
     G = lax.cond(batch_any(zero), exact, lambda A: G_gen, A)
     return d, G
 
@@ -270,10 +279,10 @@ def _det_small_gradT(A, n, fld, prec, unroll_steps, block):
 @functools.lru_cache(maxsize=None)
 def _det_diff(n, dtype, prec, unroll_steps, block, fast):
     """custom_jvp det on (B, n, n): d det = tr(adj(A) dA), finite for singular A.
-    fast: True (kernels), False (generic) or "small" (generic LU with the kernel
-    fallback for exact zero pivots, see _det_small_gradT)."""
+    fast: True (kernels), False (generic) or "small" / "xla" (generic LU with the
+    kernels' / _lu_masked's LU for exact zero pivots, see _det_small_gradT)."""
     fld = Field(dtype)
-    small = fast == "small"
+    small = fast in ("small", "xla")
 
     @jax.custom_jvp
     def f(A):
@@ -291,7 +300,8 @@ def _det_diff(n, dtype, prec, unroll_steps, block, fast):
             d, vjp = jax.vjp(_det_poly, A)
             (G,) = vjp(jnp.ones_like(d))
         elif small:
-            d, G = _det_small_gradT(A, n, fld, prec, unroll_steps, block)
+            kernels = fast == "small"
+            d, G = _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels)
         else:
             parts = _parts(A, n, fld, prec, unroll_steps, block, fast, False)
             sign, logabs, invT, LU, g0, zero = parts

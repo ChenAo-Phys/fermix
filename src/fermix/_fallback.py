@@ -60,7 +60,41 @@ def _slogdet_generic(A):
     return _slog_from_lu(lu, piv)
 
 
-def _lu_parts_generic(A, N, zero_singular=True):
+def _lu_masked(A):
+    """lax.linalg.lu's (lu, piv, perm) from a partial-pivoting LU in jax.numpy (n
+    rank-1 steps over the whole batch: slow). Batched lu on a CUDA GPU is cuBLAS's
+    getrfBatched, which is not a valid factorisation of an exactly singular matrix
+    (P A != L U after a zero pivot column); this one skips a zero pivot column as
+    LAPACK does (pivot by |re| + |im|), so the factors stay exact. For the rare
+    zero-pivot branch of det's gradient on a CUDA GPU without the kernels."""
+    B, n, _ = A.shape
+    idx = jnp.arange(n)
+    bi = jnp.arange(B)
+
+    def step(k, carry):
+        a, piv, perm = carry
+        col = a[:, :, k]
+        mag = jnp.abs(jnp.real(col)) + jnp.abs(jnp.imag(col))
+        p = jnp.argmax(jnp.where(idx >= k, mag, -1), axis=1).astype(jnp.int32)
+        rk, rp = a[bi, k], a[bi, p]
+        a = a.at[bi, p].set(rk).at[bi, k].set(rp)
+        qk, qp = perm[bi, k], perm[bi, p]
+        perm = perm.at[bi, p].set(qk).at[bi, k].set(qp)
+        piv = piv.at[:, k].set(p)
+        d = a[:, k, k]
+        below = idx > k
+        # a zero pivot means a zero column below it: multipliers 0, nothing to update
+        l = jnp.where(below, a[:, :, k] / jnp.where(d == 0, 1, d)[:, None], 0)
+        a = a - l[:, :, None] * jnp.where(below, a[:, k, :], 0)[:, None, :]
+        a = jnp.where(below[:, None] & (idx == k), l[:, :, None], a)
+        return a, piv, perm
+
+    piv = jnp.zeros((B, n), jnp.int32)
+    perm = jnp.broadcast_to(jnp.arange(n, dtype=jnp.int32), (B, n))
+    return lax.fori_loop(0, n, step, (A, piv, perm))
+
+
+def _lu_parts_generic(A, N, zero_singular=True, lu_fn=lax.linalg.lu):
     """(sign, logabs, invT, LU, g0, zero) with the same conventions as
     _inverse._lu_parts: A[g0] = L U, invT = A^-T formed with zero pivots replaced by 1
     (finite for singular A; no conjugation, so it is the holomorphic derivative of
@@ -72,10 +106,10 @@ def _lu_parts_generic(A, N, zero_singular=True):
     ([[A, 0], [0, I]] = [[L, 0], [0, I]] [[U, 0], [0, I]] in the same row order), so
     nothing here depends on N and (sign, logabs) comes from the very lu(A) the forward
     _slogdet_generic uses -- the value under differentiation is then bit-identical to a
-    plain forward call."""
+    plain forward call. lu_fn: the factorisation (lax.linalg.lu or _lu_masked)."""
     n = A.shape[-1]
     dt = A.dtype
-    lu, piv, perm = lax.linalg.lu(A)
+    lu, piv, perm = lu_fn(A)
     sign, logabs = _slog_from_lu(lu, piv)
     zero = jnp.diagonal(lu, axis1=-2, axis2=-1) == 0
     Ut = lu + zero.astype(dt)[..., None] * jnp.eye(n, dtype=dt)

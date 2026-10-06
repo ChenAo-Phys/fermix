@@ -10,7 +10,7 @@ Designed for quantum Monte Carlo in fermionic systems: a large batch of moderate
 
 ## Install
 
-Requires jax >= 0.7.1
+Requires jax >= 0.7.1; the float64 / complex128 kernels need jax >= 0.9.2.
 
 ```bash
 pip install fermix
@@ -44,7 +44,7 @@ jax.numpy (the generic fallback path). The time costs of `det` and `pf` are simi
 
 ## Notes and limits
 
-- Without a CUDA GPU the call emits a `FermixFallbackWarning` and runs a much slower generic jax.numpy path;
+- Without a CUDA GPU (or for float64 / complex128 with jax < 0.9.2) the call emits a `FermixFallbackWarning` and runs a much slower generic jax.numpy path;
   dtypes other than the four supported ones raise `TypeError`.
 - Launch parameters are tuned per GPU architecture and dtype (`fermix._common.TUNES`); only the A100-80GB and the H200 have measured tables, other GPUs use the closest one.
 - `prec` selects the block-GEMM algorithm: `"tf32x3"` (default, tensor cores at fp32-level accuracy) or `"ieee"`

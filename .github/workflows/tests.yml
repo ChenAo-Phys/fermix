@@ -18,6 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        jax: ["latest"]
+        include:
+          # the declared lower bound (pyproject: jax >= 0.7.1)
+          - python-version: "3.11"
+            jax: "0.7.1"
     env:
       JAX_PLATFORMS: cpu
     steps:
@@ -26,6 +31,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: pip install -e ".[test]"
+        run: |
+          pip install -e ".[test]"
+          if [ "${{ matrix.jax }}" != "latest" ]; then
+            pip install "jax==${{ matrix.jax }}" "jaxlib==${{ matrix.jax }}"
+          fi
       - name: Run tests
         run: pytest -q
