@@ -63,7 +63,7 @@ jax.numpy (the generic fallback path). The time costs of `det` and `pf` are simi
   author  = {Chen, Ao},
   title   = {{fermix}: Fast batched determinants and Pfaffians in {JAX}},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/ChenAo-Phys/fermix}
 }
 ```

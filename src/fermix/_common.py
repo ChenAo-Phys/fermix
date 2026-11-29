@@ -550,6 +550,21 @@ def _lat_layout(m, r0, N):
     return ((max(N - mp, 0), mp),)
 
 
+def _tile_rows(start, h, n):
+    """Ref index of the rows [start, start + h) of a panel tile in an n-row buffer: a
+    slice, or -- for a latency-mode tile overhanging the matrix (_lat_layout) -- the
+    same rows as an int32 index array. Both give the same pointers and the kernels
+    mask every access past n either way, but jax >= 0.12 rejects a slice that is
+    statically out of bounds at trace time, masked or not (up to 0.11 its check
+    skipped the slices starting at row 0, which the overhanging tiles do). An index
+    array is not a drop-in slice in every position: array-indexed axes lead the
+    indexed shape, so an index with a slice *before* the array needs both axes
+    spelled out as arrays (as _pf_panel_kernel does for gbufT)."""
+    if start + h > n:
+        return start + lax.broadcasted_iota(jnp.int32, (h,), 0)
+    return pl.ds(start, h)
+
+
 def _lat_warps(mp, t, pf=False):
     """Latency-mode warps for a tile of mp rows (see Tune.lat_rows_*)."""
     if pf:
@@ -675,6 +690,7 @@ __all__ = [
     "_next_pow2",
     "_layout",
     "_lat_layout",
+    "_tile_rows",
     "_lat_warps",
     "_grid_class",
     "_Blk",

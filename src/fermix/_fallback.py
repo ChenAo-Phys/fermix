@@ -33,26 +33,49 @@ def _pairwise(x, op, fill):
     return x[..., 0]
 
 
-def _slog_from_lu(lu, piv):
-    """(sign, logabs) of the matrix P L U from the diagonal of U and the LAPACK pivots.
-    An exact zero pivot gives (0, -inf). The float reductions are explicit pairwise
-    trees (see _pairwise); the integer ones are exact in any order."""
-    d = jnp.diagonal(lu, axis1=-2, axis2=-1)
-    iota = jnp.arange(lu.shape[-1], dtype=piv.dtype)
-    swaps = jnp.sum(piv != iota, axis=-1)
+def _slog_from_pivots(d, swaps):
+    """(sign, logabs) of (-1)^swaps prod(d) from the pivots d (B, m) of a factorisation
+    and its number of row swaps (B,). An exact zero pivot gives (0, -inf). The float
+    reductions are explicit pairwise trees over the pivot axis (see _pairwise); the
+    integer ones are exact in any order.
+
+    Every generic value comes through here, *after* its factorisation loop: a running
+    sign / log kept in the loop carry is not reproducible between programs. XLA's CPU
+    backend fuses multiply-adds, and which products it fuses is decided per compiled
+    loop body, so the same scalar chain in the forward's loop and in the jvp's (or in
+    a batched (B,) carry and a vmapped (B, 1) one) can round differently: slogpf's
+    complex sign under jvp was 3-12 ulp off the forward's and a vmapped float32 pf
+    1 ulp off the batched one (aarch64, jax 0.12.1, 2026-11-28) while the pivots
+    themselves were bit-identical. Reducing the (B, m) pivots outside the loop gives
+    every program the same elementwise ops over the same inner axis."""
     zero = jnp.any(d == 0, axis=-1)
     dsafe = jnp.where(d == 0, 1, d)
-    if jnp.iscomplexobj(lu):
+    if jnp.iscomplexobj(d):
         # unit phases of the pivots; the parity only flips the sign (exact)
         sign = _pairwise(dsafe / jnp.abs(dsafe), jnp.multiply, 1)
         sign = jnp.where(swaps % 2 == 1, -sign, sign)
     else:
         parity = swaps + jnp.sum(d < 0, axis=-1)
-        sign = jnp.where(parity % 2 == 1, -1.0, 1.0).astype(lu.dtype)
+        sign = jnp.where(parity % 2 == 1, -1.0, 1.0).astype(d.dtype)
     sign = jnp.where(zero, 0, sign)
     logsum = _pairwise(jnp.log(jnp.abs(dsafe)), jnp.add, 0)
     logabs = jnp.where(zero, -jnp.inf, logsum)
-    return sign, logabs.astype(jnp.finfo(lu.dtype).dtype)
+    return sign, logabs.astype(jnp.finfo(d.dtype).dtype)
+
+
+def _slog_from_lu(lu, piv):
+    """(sign, logabs) of the matrix P L U from the diagonal of U and the LAPACK pivots
+    (see _slog_from_pivots)."""
+    d = jnp.diagonal(lu, axis1=-2, axis2=-1)
+    iota = jnp.arange(lu.shape[-1], dtype=piv.dtype)
+    return _slog_from_pivots(d, jnp.sum(piv != iota, axis=-1))
+
+
+def _pr_pivots(T):
+    """The pair pivots T[2s, 2s+1] (B, n / 2) of a finished Parlett-Reid run: a pair's
+    entry is final once its step is done (later steps permute and update the trailing
+    block only)."""
+    return jnp.diagonal(T[:, 0::2, 1::2], axis1=1, axis2=2)
 
 
 def _slogdet_generic(A):
@@ -231,14 +254,15 @@ def _pf_parts_generic(S, adjugate):
     masked Parlett-Reid of _slogpf_generic extended to keep the factor L (the w / tau
     vectors of the pair steps, rows permuted along), the reduced matrix T (its pair
     entries are the pivots) and the permutation. (sign, logabs) run the very same
-    scalar updates as _slogpf_generic, so they are bit-identical to it."""
+    pivots and swap count as _slogpf_generic through the same _slog_from_pivots, so
+    they are bit-identical to it."""
     B, n, _ = S.shape
     dt = S.dtype
     ar = jnp.arange(n)
     idx = ar[None, :]
 
     def step(k, carry):
-        A, L, perm, sign, log, par = carry
+        A, L, perm, swaps = carry
         c = 2 * k
         col = lax.dynamic_index_in_dim(A, c, axis=2, keepdims=False)
         cand = jnp.where(idx > c, jnp.abs(col), -1.0)
@@ -249,8 +273,6 @@ def _pf_parts_generic(S, adjugate):
         A = jnp.take_along_axis(A, p[:, None, :], axis=2)
         L = jnp.take_along_axis(L, p[:, :, None], axis=1)
         perm = jnp.take_along_axis(perm, p, axis=1)
-        swapped = kp != c + 1
-        sign = jnp.where(swapped, -sign, sign)
         colc = lax.dynamic_index_in_dim(A, c, axis=2, keepdims=False)
         colc1 = lax.dynamic_index_in_dim(A, c + 1, axis=2, keepdims=False)
         d = lax.dynamic_index_in_dim(colc1, c, axis=1, keepdims=False)
@@ -261,18 +283,17 @@ def _pf_parts_generic(S, adjugate):
         A = A + tau[:, :, None] * w[:, None, :] - w[:, :, None] * tau[:, None, :]
         L = jnp.where(idx[None, :] == c, w[:, :, None], L)  # column a: M[U, p]
         L = jnp.where(idx[None, :] == c + 1, tau[:, :, None], L)  # column p: tau
-        sign, log = sign * jnp.sign(d), log + jnp.log(jnp.abs(d))
-        return A, L, perm, sign, log, par ^ swapped
+        return A, L, perm, swaps + (kp != c + 1)
 
     perm0 = jnp.broadcast_to(ar, (B, n))
-    init = (S, jnp.zeros_like(S), perm0, jnp.ones(B, dt))
-    init += (jnp.zeros(B, jnp.finfo(dt).dtype), jnp.zeros(B, bool))
-    T, L0, perm, sign, log, par = lax.fori_loop(0, n // 2, step, init)
+    init = (S, jnp.zeros_like(S), perm0, jnp.zeros(B, jnp.int32))
+    T, L0, perm, swaps = lax.fori_loop(0, n // 2, step, init)
     h = n // 2
     hp = lax.Precision.HIGHEST
-    d = jnp.diagonal(T[:, 0::2, 1::2], axis1=1, axis2=2)  # T[2s, 2s+1]: the pivots
+    d = _pr_pivots(T)
+    sign, log = _slog_from_pivots(d, swaps)
     K = _pivot_index(d, n)
-    sgnP = jnp.where(par, -1.0, 1.0).astype(dt)
+    sgnP = jnp.where(swaps % 2 == 1, -1.0, 1.0).astype(dt)
     eye = jnp.broadcast_to(jnp.eye(n, dtype=dt), (B, n, n))
     iperm = jnp.argsort(perm, axis=1)  # G_S[perm[f], perm[c]] = PT[f, c]
 
@@ -302,14 +323,15 @@ def _slogpf_generic(S):
     updates) written with masks so that every step has static shapes; same pivoting
     convention as the kernels. S is skew-symmetric (S^T = -S, also for complex S);
     the pivot is the entry of largest magnitude, it contributes d / |d| to the sign
-    (exactly +-1 for real S) and log|d| to logabs."""
+    (exactly +-1 for real S) and log|d| to logabs, both taken from the pivots after
+    the loop (_slog_from_pivots)."""
     B, n, _ = S.shape
     dt = S.dtype
     ar = jnp.arange(n)
     idx = ar[None, :]
 
     def step(k, carry):
-        A, sign, log = carry
+        A, swaps = carry
         c = 2 * k
         col = lax.dynamic_index_in_dim(A, c, axis=2, keepdims=False)  # (B, n)
         cand = jnp.where(idx > c, jnp.abs(col), -1.0)
@@ -318,7 +340,6 @@ def _slogpf_generic(S):
         p = jnp.where(idx == c + 1, kp[:, None], moved)
         A = jnp.take_along_axis(A, p[:, :, None], axis=1)
         A = jnp.take_along_axis(A, p[:, None, :], axis=2)
-        sign = jnp.where(kp != c + 1, -sign, sign)
         colc = lax.dynamic_index_in_dim(A, c, axis=2, keepdims=False)
         colc1 = lax.dynamic_index_in_dim(A, c + 1, axis=2, keepdims=False)
         d = lax.dynamic_index_in_dim(colc1, c, axis=1, keepdims=False)  # A[c, c+1]
@@ -327,8 +348,7 @@ def _slogpf_generic(S):
         tau = -colc * inv[:, None] * mask
         w = colc1 * mask
         A = A + tau[:, :, None] * w[:, None, :] - w[:, :, None] * tau[:, None, :]
-        return A, sign * jnp.sign(d), log + jnp.log(jnp.abs(d))
+        return A, swaps + (kp != c + 1)
 
-    init = (S, jnp.ones(B, dt), jnp.zeros(B, jnp.finfo(dt).dtype))
-    _, sign, log = lax.fori_loop(0, n // 2, step, init)
-    return sign, log
+    T, swaps = lax.fori_loop(0, n // 2, step, (S, jnp.zeros(B, jnp.int32)))
+    return _slog_from_pivots(_pr_pivots(T), swaps)

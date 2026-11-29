@@ -32,6 +32,7 @@ from ._common import (
     INNER,
     _layout,
     _lat_layout,
+    _tile_rows,
     _lat_warps,
     _Blk,
     _split_blk,
@@ -110,12 +111,22 @@ def _pf_panel_kernel(
     offs = [start - r0 for start, h in chunks]
     iotas = [lax.broadcasted_iota(jnp.int32, (h,), 0) for start, h in chunks]
     trs = [io + off for io, off in zip(iotas, offs)]
-    rows = lambda start, h: pl.ds(start, h)
+    rows = lambda start, h: _tile_rows(start, h, n)
     # static in-bounds masks of the chunks overhanging the matrix (None: no overhang)
     inbs = [
         (start + io) < n if start + h > n else None
         for (start, h), io in zip(chunks, iotas)
     ]
+
+    def gt_rows(ip, c):
+        """Index of chunk c's (bi, h) tile in gbufT (rows of inner block ip). An
+        overhanging chunk's rows are an index array (see _tile_rows), which leads the
+        indexed shape wherever it stands, so both axes are spelled out as arrays."""
+        start, h = chunks[c]
+        if inbs[c] is None:
+            return (pl.ds(ip * bi, bi), rows(start, h))
+        return ((ip * bi + ci)[:, None], rows(start, h)[None, :])
+
     one = fld.rscalar(1.0)
     minus = fld.rscalar(-1.0)
 
@@ -164,7 +175,7 @@ def _pf_panel_kernel(
             col = -row_a + vsum(Gs[c] * h_a[None, :], axis=1)
             for ip in range(i):
                 if gbufT_ref is not None:
-                    gt_idx = (pl.ds(ip * bi, bi), rows(start, h))
+                    gt_idx = gt_rows(ip, c)
                     if inb is None:
                         Gt = ld(gbufT_ref, gt_idx)
                     else:
@@ -225,16 +236,15 @@ def _pf_panel_kernel(
         Gs, unas, ranks, sign, logabs = lax.fori_loop(0, hi, step, carry)
         for c, (start, h) in enumerate(chunks):
             g_idx = (rows(start, h), pl.ds(i * bi, bi))
-            gt_idx = (pl.ds(i * bi, bi), rows(start, h))
             inb = inbs[c]
             if inb is None:
                 st(gbuf_ref, g_idx, Gs[c])
                 if gbufT_ref is not None:
-                    st(gbufT_ref, gt_idx, Gs[c].T)
+                    st(gbufT_ref, gt_rows(i, c), Gs[c].T)
             else:
                 mst(gbuf_ref, g_idx, Gs[c], mask=inb[:, None])
                 if gbufT_ref is not None:
-                    mst(gbufT_ref, gt_idx, Gs[c].T, mask=inb[None, :])
+                    mst(gbufT_ref, gt_rows(i, c), Gs[c].T, mask=inb[None, :])
         plgpu.debug_barrier()
 
     if identity_phys:

@@ -34,6 +34,7 @@ from ._common import (
     _next_pow2,
     _layout,
     _lat_layout,
+    _tile_rows,
     _lat_warps,
     _Blk,
     _split_blk,
@@ -91,7 +92,7 @@ def _lu_inner_kernel(
     trs = [
         lax.broadcasted_iota(jnp.int32, (h,), 0) + off for off, h in zip(offs, heights)
     ]
-    rows = lambda start, h: pl.ds(start, h)
+    rows = lambda start, h: _tile_rows(start, h, n)
     # static in-bounds masks of the chunks overhanging the matrix (None: no overhang)
     inbs = [
         (

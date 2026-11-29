@@ -748,6 +748,42 @@ def test_latency_mode_forward_and_grad(dtype):
     )
 
 
+@dtypes
+def test_latency_mode_kernels_trace_on_any_backend(dtype, monkeypatch):
+    """jax checks a kernel's ref indices statically while it traces it, and jax >= 0.12
+    rejects a slice that leaves its buffer even when every access through it is
+    masked: the overhanging tiles of the latency mode failed that way for every
+    n > 1024 whose padded size is not a power of 2 (fermix 0.1.0; their rows are index
+    arrays now, _common._tile_rows). Tracing needs no GPU, so this guard runs wherever
+    the suite does: the device is faked and the latency mode forced at a small n by a
+    table override (72 -> 96 padded: a 128-row tile on the first block, fitted ones
+    after it), and the forward and the gradient program of every function must trace
+    with their kernels (the 64-bit kinds only where the kernels apply)."""
+    import dataclasses
+    from fermix import _common, api
+
+    n = 72  # above every table's generic-by-size limit
+    base = _common.TUNES[_common._arch()][IDS[DTYPES.index(dtype)]]
+    wide = np.finfo(dtype).dtype == np.float64
+    kernels = not wide or api._JAXLIB >= api._F64_DOT_JAXLIB
+    monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
+    _common.OVERRIDE = dataclasses.replace(base, latency_min_n=64)
+    try:
+        jax.clear_caches()
+        x = jnp.zeros((1, n, n), dtype)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FermixFallbackWarning)
+            for f in (slogdet, det, slogpf, pf):
+                # logabs of the slog pair, the value itself for det / pf
+                loss = lambda a: jnp.real(jax.tree.leaves(f(a))[-1]).sum()
+                for program in (f, jax.grad(loss)):
+                    traced = str(jax.make_jaxpr(program)(x))
+                    assert ("pallas_call" in traced) == kernels
+    finally:
+        _common.OVERRIDE = None
+        jax.clear_caches()
+
+
 # ------------------------------------------------------------ 128-column LU block
 @dtypes
 def test_block128_matches_default(dtype):

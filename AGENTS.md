@@ -76,6 +76,13 @@ Origin: the kernels were developed as `Hubbard_Next_Neighbor_SC/project/fast_lin
   stays a cond and the branch is chosen for the vmapped batch as a whole, exactly as in a batched call); the branches
   must agree wherever both are valid. Batch-level float reductions that feed a value (`_lu_det`, `_pf_adj_coeffs`,
   `_pf_value`) are explicit pairwise trees (`_fallback._pairwise`) so batched and vmapped programs agree bit-for-bit.
+  The generic path takes (sign, logabs) from the pivots *after* its factorisation loop
+  (`_fallback._slog_from_pivots`), never from a running product in the loop carry: XLA's CPU backend fuses
+  multiply-adds per compiled loop body, so the same scalar chain rounds differently in the forward's loop, the
+  jvp's and a vmapped one (aarch64, jax 0.12.1: slogpf's complex sign 3-12 ulp off under jvp, float32 pf 1 ulp off
+  under vmap, with bit-identical pivots). The loop's own arithmetic stays at XLA's mercy: on aarch64 with jax 0.7.1
+  the batched program fuses both products of the Parlett-Reid rank-2 update and the vmapped one only one, so
+  `test_vmap_matches_batched` fails there by a few ulp (jax 0.12.1 on the same machine fuses both alike).
   No (B, N, N) XLA reductions: XLA's GPU compile of such a reduce fusion blows up with B and N (the det gradient at
   n = 256, B = 4096 never finished compiling while `_perm_sign` counted inversions that way). Test:
   `test_vmap_matches_batched`; benchmark: `benchmarks/vmap_bench.py` (batched vs vmapped forward / gradient).
@@ -113,6 +120,15 @@ Origin: the kernels were developed as `Hubbard_Next_Neighbor_SC/project/fast_lin
   assembly reads one stacked buffer. Bit-identity between the forward and its jvp holds in both regimes (the same
   tile/warps choice is made from n alone — never from B, which is 1 at trace time under `jax.vmap`). Time large n
   with `benchmarks/large_n.py` (clock warm-up included: a cold A100 runs the first calls 1.5–2x slower).
+- **A ref slice must stay inside its buffer statically, masked or not.** jax checks `pl.ds` against the buffer shape
+  while it traces a kernel, and jax >= 0.12 rejects an out-of-bounds slice even when every access through it is
+  masked (up to 0.11 the check skipped slices starting at 0, which is how 0.1.0 shipped with one: every n > 1024
+  whose padded N is not a power of 2 failed to trace). A latency-mode tile that overhangs the matrix therefore takes
+  its rows as an int32 index array (`_common._tile_rows`: the same pointers, bit-identical results, no measurable
+  cost). An index array is not a drop-in slice in every position: array-indexed axes lead the indexed shape, so an
+  index with a slice *before* the array needs both axes as arrays (`gt_rows` in `_pf_panel_kernel`). Test:
+  `test_latency_mode_kernels_trace_on_any_backend` (trace-only with a faked device and the latency mode forced at a
+  small n, so CPU CI runs it against the newest jax).
 - `CLAUDE.local.md` is gitignored, so a fresh clone has no notes: keep it up to date as you work (it, with
   `benchmark_data.md`, is the only record of measured numbers, dead ends and gotchas), and never put anything there
   that the repo needs to ship. **New timing tables go into `benchmark_data.md`**, not into the notes; if they belong
