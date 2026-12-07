@@ -812,10 +812,11 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
 def test_vmap_matches_batched(dtype):
     """Frameworks vmap a per-sample function, so inside the vmap every fermix call has
     B = 1 and JAX rebuilds the batch (a leading grid axis for the kernels). The vmapped
-    forward must equal the batched one bit-for-bit and the gradient to round-off (the
-    kernels do the same arithmetic per matrix and the batch-level reductions are
-    explicit pairwise trees; XLA's CPU dots of the generic path re-block with the batch
-    layout, 1e-16), including a batch with exactly singular members, whose rare
+    forward must equal the batched one bit-for-bit and the gradient and the inverse of
+    return_inv=True to round-off (the kernels do the same arithmetic per matrix and the
+    batch-level reductions are explicit pairwise trees; XLA's CPU dots and triangular
+    solves of the generic path re-block with the batch layout, 1e-16 -- on x86, not on
+    aarch64), including a batch with exactly singular members, whose rare
     branches are lax.conds on a batch-level predicate. That predicate goes through
     _common.batch_any so it stays unbatched under vmap; otherwise the cond becomes a
     select that evaluates both branches on every call (det gradient 2.5x slower at
@@ -848,7 +849,11 @@ def test_vmap_matches_batched(dtype):
     for f, s, x in cases:
         x = jnp.asarray(x)
         for b, v in zip(jax.tree.leaves(f(x)), jax.tree.leaves(jax.vmap(f)(x))):
-            assert np.array_equal(np.asarray(b), np.asarray(v))
+            b, v = np.asarray(b), np.asarray(v)
+            if b.ndim == 1:  # sign, logabs, det, pf
+                assert np.array_equal(b, v)
+            else:  # the inverse: GEMMs, like the gradient
+                assert np.all(np.isfinite(b)) and relerr(v, b) < tol(dtype, 1e-6, 1e-14)
         g = jax.grad(lambda a: jnp.sum(s(f(a))))
         vg = jax.vmap(jax.grad(lambda a: s(f(a))))
         gb = np.asarray(g(x))
