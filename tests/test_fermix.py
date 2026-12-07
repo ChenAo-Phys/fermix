@@ -260,10 +260,10 @@ def test_public_kwargs_match_defaults():
     s0, l0 = map(np.asarray, slogdet(x))
     d0 = np.asarray(det(xd))
     assert np.all(np.isfinite(d0)) and np.all(d0 != 0)
-    for kw in (dict(block=32), dict(block=64), dict(block=128)):
-        s, l = map(np.asarray, slogdet(x, **kw))
+    for block in (32, 64, 128):
+        s, l = map(np.asarray, slogdet(x, block=block))
         assert np.array_equal(s, s0) and np.max(np.abs(l - l0)) < log_tol(np.float32, n)
-        assert relerr(np.asarray(det(xd, **kw)), d0) < rel_tol(np.float32)
+        assert relerr(np.asarray(det(xd, block=block)), d0) < rel_tol(np.float32)
     for unroll in (True, False):
         s, l = map(np.asarray, slogdet(x, unroll_steps=unroll))
         assert np.array_equal(s, s0) and np.max(np.abs(l - l0)) < log_tol(np.float32, n)
@@ -784,6 +784,62 @@ def test_latency_mode_kernels_trace_on_any_backend(dtype, monkeypatch):
         jax.clear_caches()
 
 
+def test_latency_mode_blocks_share_their_launchers():
+    """The latency mode's kernels take their block offset as an operand, so the blocks
+    of one tile class call a kernel with the same parameters; _common._per_class sends
+    those calls through one jitted function per configuration, which jax traces and
+    lowers once (at n = 2048 the Python tracing and lowering of every call's own copy
+    was most of the cold compile time). Checked on a stand-in launcher: one trace for
+    the blocks of a class, with every block's own offset in the result; a new one
+    for another class, another static keyword or another table override; and a
+    static offset (the throughput regime, where no two blocks share a kernel) is
+    called directly."""
+    import dataclasses
+    from fermix import _common
+
+    traced = []
+
+    @_common._per_class
+    def launch(x, *, blk, scale):
+        traced.append((blk.lat, blk.mp, scale))
+        return x * scale + (blk.blk[0] if blk.lat else blk.r0)
+
+    def chain(mp, scale, lat=True):
+        def run(x):
+            for r0 in (0, 8, 16):
+                x = launch(x, blk=_common._Blk(r0, lat, mp), scale=scale)
+            return x
+
+        return jax.jit(run)
+
+    x = jnp.arange(4, dtype=jnp.int32)
+
+    def want(scale):
+        y = np.arange(4)
+        for r0 in (0, 8, 16):
+            y = y * scale + r0
+        return y
+
+    try:
+        jax.clear_caches()
+        assert np.array_equal(chain(64, 2)(x), want(2))
+        assert traced == [(True, 64, 2)]
+        chain(64, 2)(x)  # a new outer program finds the launcher traced
+        assert len(traced) == 1
+        assert np.array_equal(chain(64, 3)(x), want(3))
+        chain(128, 2)(x)
+        assert traced[1:] == [(True, 64, 3), (True, 128, 2)]
+        _common.OVERRIDE = dataclasses.replace(_common._tune(), latency_min_n=64)
+        chain(64, 2)(x)
+        assert len(traced) == 4
+        _common.OVERRIDE = None
+        assert np.array_equal(chain(64, 2, lat=False)(x), want(2))
+        assert traced[4:] == [(False, 64, 2)] * 3
+    finally:
+        _common.OVERRIDE = None
+        jax.clear_caches()
+
+
 # ------------------------------------------------------------ 128-column LU block
 @dtypes
 def test_block128_matches_default(dtype):
@@ -850,6 +906,260 @@ def test_large_n_generic_dispatch(dtype):
         assert np.max(np.abs(g - ref)) < rel_tol(dtype) * scale
         assert np.all(g[1] == 0)
         assert relerr(g[0], ref[0]) < rel_tol(dtype)
+    finally:
+        _common.OVERRIDE = None
+        jax.clear_caches()
+
+
+# ---------------------------------------------------------- Mosaic GPU trailing update
+@pytest.mark.parametrize("mode", ["blocks", "mixed", "latency", "block128"])
+@pytest.mark.parametrize("dtype", DTYPES[::2], ids=IDS[::2])
+def test_mgpu_trailing_update(dtype, mode):
+    """The Mosaic GPU variant of the LU trailing update (fermix._mgpu: a Triton kernel
+    moves the rows displaced by the pivots, then TMA tile copies and warpgroup TF32
+    products on contiguous tiles) takes the blocks with at least Tune.lu_mgpu_min_m
+    trailing rows, on Hopper GPUs only; forced here by a table override, in the
+    throughput regime (64-blocks, padded), with the last blocks left to the Triton
+    GEMM (both kernels in one factorisation), in the latency mode (one tile per
+    panel, class grids), and with the 128-column block, whose program has room for
+    one tile slot only. The forward must match the 64-bit reference, the primal
+    under vjp and a vmapped forward the batched forward bit-for-bit, the gradient the
+    inverse; a member with a zero column keeps its exact zero pivot through the
+    tensor-core products (-inf, zero gradient). Skipped where the kernel does not
+    apply."""
+    import dataclasses
+    from fermix import _common, _mgpu
+    from fermix._field import Field
+
+    kind = IDS[DTYPES.index(dtype)]
+    base = _common.TUNES[_common._arch()][kind]
+    cases = {
+        "blocks": (200, {}, {}),
+        "mixed": (200, {}, dict(lu_mgpu_min_m=128)),
+        "latency": (150, {}, dict(latency_min_n=64)),
+        "block128": (300, dict(block=128), {}),
+    }
+    n, kw, over = cases[mode]
+    tune = dataclasses.replace(base, **{"lu_mgpu_min_m": 0, **over})
+    b = kw.get("block") or _common._lu_block(n, tune)
+    if _mgpu.mgpu_layout(n, b, Field(dtype), "tf32x3", tune) is None:
+        pytest.skip("the Mosaic GPU kernel needs a Hopper GPU and its jax release")
+    gen = np.random.default_rng(13)
+    A = randn((3, n, n), dtype, gen)
+    A[2, :, 5] = 0.0  # exact zero pivot
+    x = jnp.asarray(A)
+    f = lambda a: slogdet(a, **kw)
+    _common.OVERRIDE = tune
+    try:
+        jax.clear_caches()
+        program = str(jax.make_jaxpr(f)(x))
+        assert "mpmd_map" in program and "_lu_patch_kernel" in program
+        assert ("_lu_gemm_kernel" in program) == (mode == "mixed")
+        s, l = map(np.asarray, f(x))
+        s64, l64 = np.linalg.slogdet(ref64(A[:2]))
+        assert_sign(s[:2], s64, dtype, log_tol(dtype, n))
+        assert np.max(np.abs(l[:2] - l64)) < log_tol(dtype, n)
+        assert s[2] == 0 and np.isneginf(l[2])
+        for batched, vmapped in zip(f(x), jax.vmap(f)(x)):
+            assert np.array_equal(np.asarray(batched), np.asarray(vmapped))
+        primal, vjp_fn = jax.vjp(f, x)
+        for direct, under_vjp in zip(f(x), primal):
+            assert np.array_equal(np.asarray(direct), np.asarray(under_vjp))
+        (g,) = vjp_fn((jnp.zeros_like(primal[0]), jnp.ones_like(primal[1])))
+        g = np.asarray(g)
+        inv = np.linalg.inv(ref64(A[:2]))
+        assert relerr(g[:2], np.swapaxes(inv, -1, -2)) < tol(dtype, 1e-3, 1e-9)
+        assert np.all(g[2] == 0)
+    finally:
+        _common.OVERRIDE = None
+        jax.clear_caches()
+
+
+@pytest.mark.parametrize("func", ["slogdet", "slogpf"])
+def test_mgpu_batch_past_the_grid_limit(func):
+    """B >= 65536 with the Mosaic trailing update: Mosaic GPU launches the first
+    grid axis on CUDA's z (limit 65535), which is why the kernel takes one flat
+    axis over (member, row strip, column strip) and unravels it. 65537 members (8
+    matrices, tiled) must each give the result of its matrix in a small batch, so
+    that a wrong unravelling, which would leave members unupdated or update them
+    twice, cannot pass. float32 at n = 64, the smallest n with a trailing block
+    (1 GB of input). Skipped where the kernel does not apply."""
+    import dataclasses
+    from fermix import _common, _mgpu
+    from fermix._field import Field
+
+    n, B = 64, 65537
+    base = _common.TUNES[_common._arch()]["f32"]
+    tune = dataclasses.replace(base, lu_mgpu_min_m=0, pf_mgpu_min_m=0)
+    pf = func == "slogpf"
+    b = _common.BLOCK if pf else _common._lu_block(n, tune)
+    if _mgpu.mgpu_layout(n, b, Field.of(np.float32), "tf32x3", tune, pf=pf) is None:
+        pytest.skip("the Mosaic GPU kernel needs a Hopper GPU and its jax release")
+    A = randn((8, n, n), np.float32, np.random.default_rng(29))
+    if pf:
+        A = skew(A)
+        f = lambda a: slogpf(a, skew_symmetrize=False)
+    else:
+        f = slogdet
+    _common.OVERRIDE = tune
+    try:
+        jax.clear_caches()
+        x = jnp.asarray(A)
+        assert "mpmd_map" in str(jax.make_jaxpr(f)(x))
+        small = [np.asarray(r) for r in f(x)]
+        big = jnp.tile(x, (-(-B // 8), 1, 1))[:B]
+        got = [np.asarray(r) for r in f(big)]
+        del big
+        member = np.arange(B) % 8
+        for g, s in zip(got, small):
+            assert np.array_equal(g, s[member])
+    finally:
+        _common.OVERRIDE = None
+        jax.clear_caches()
+
+
+def test_mgpu_complex_parts_are_equally_accurate():
+    """One tensor-core accumulator per real product in the Mosaic kernel: the tensor
+    core adds every term at the accumulator's own magnitude, so the two products of
+    the imaginary part of a complex64 update, summed in one accumulator, left it
+    1.5x the rms error of the real part (3x with the second product's cross terms
+    added after the first's leading one), which the gradients showed. Checked on
+    one LU-form update C - L U against complex128."""
+    import dataclasses
+    from fermix import _common, _mgpu
+    from fermix._field import Field
+
+    fld = Field.of(np.complex64)
+    b, m, B = 64, 128, 4
+    n = b + m
+    tune = _common.TUNES[_common._arch()]["c64"]
+    tune = dataclasses.replace(tune, lu_mgpu_min_m=0)
+    layout = _mgpu.mgpu_layout(m, b, fld, "tf32x3", tune)
+    if layout is None:
+        pytest.skip("the Mosaic GPU kernel needs a Hopper GPU and its jax release")
+    gen = np.random.default_rng(23)
+    P = randn((B, n, n), np.complex64, gen)
+    UT = randn((B, n, b), np.complex64, gen)
+    tm, tn, nbuf = layout
+    lay = dict(fld=fld, blk=_common._Blk(0, False, n), b=b, tm=tm, tn=tn, nbuf=nbuf)
+    parts = lambda x: fld.split(jnp.asarray(x))
+    Q = _mgpu._trail_call((parts(P), parts(UT)), parts(P), nt=tune.lu_mgpu_nt, **lay)
+    got = np.asarray(fld.join(Q))[:, b:, b:]
+    P64, UT64 = ref64(P), ref64(UT)
+    want = P64[:, b:, b:] - P64[:, b:, :b] @ np.swapaxes(UT64[:, b:, :], 1, 2)
+    err = got - want
+    rms = lambda x: np.sqrt(np.mean(np.square(x)))
+    assert rms(err.real) < 3e-7 * rms(np.abs(want))
+    assert rms(err.imag) < 1.2 * rms(err.real)
+
+
+def test_mgpu_default_dispatch(monkeypatch):
+    """The Hopper table turns both Mosaic trailing updates on for float32 / complex64,
+    from the trailing sizes at which they were measured to pay; the Ampere table
+    leaves them off and the 64-bit kinds never take them (warpgroup products are
+    TF32). The device gate keeps them to compute capability 9 -- Blackwell reads the
+    Hopper table but has no warpgroup product, so it keeps the Triton kernels -- and
+    to the jax series the kernels were tested on (they enter through a private
+    function). Dispatch only: runs without a GPU."""
+    from fermix import _common, _mgpu
+    from fermix._field import Field
+
+    off = 1 << 30
+    hopper, ampere = _common.TUNES["hopper"], _common.TUNES["ampere"]
+    for kind in IDS:
+        assert ampere[kind].lu_mgpu_min_m == ampere[kind].pf_mgpu_min_m == off
+    api_ok = _mgpu._api_ok.__wrapped__  # the uncached check
+    monkeypatch.setattr(_mgpu, "_api_ok", lambda: True)
+    for cc in (9, 10, 8, 0):
+        monkeypatch.setattr(_mgpu, "_cc_major", lambda cc=cc: cc)
+        for dtype, kind in zip(DTYPES, IDS):
+            t, fld = hopper[kind], Field.of(dtype)
+            narrow = np.finfo(dtype).dtype == np.float32
+            for pf in (False, True):
+                b = _common.BLOCK if pf else 64
+                min_m = t.pf_mgpu_min_m if pf else t.lu_mgpu_min_m
+                at = lambda m, prec="tf32x3": _mgpu.mgpu_layout(
+                    m, b, fld, prec, t, pf=pf
+                )
+                assert (at(1024) is not None) == (narrow and cc == 9)
+                if narrow and cc == 9:
+                    assert at(min_m) is not None and at(min_m - 1) is None
+                    assert at(1024, "ieee") is None
+    for version in ((0, 12, 0), _mgpu.MGPU_JAX_END, (1, 0, 0)):
+        monkeypatch.setattr(jax, "__version_info__", version)
+        assert not api_ok()
+
+
+@pytest.mark.parametrize("mode", ["blocks", "mixed", "latency"])
+@pytest.mark.parametrize("dtype", DTYPES[::2], ids=IDS[::2])
+def test_mgpu_pf_update(dtype, mode):
+    """The Parlett-Reid factorisation in swap order (fermix._pf / _mgpu: the pair
+    steps as ever, the next block's rows kept in place so that the trailing update is
+    the Mosaic GPU kernel on contiguous tiles) takes the blocks with at least
+    Tune.pf_mgpu_min_m trailing rows, on Hopper GPUs only; forced here by a table
+    override, in the throughput regime, with the last blocks left to the Triton
+    update (both row orders in one factorisation) and in the latency mode (one
+    tile per panel, class grids). The rows and columns the pair rows displace are
+    written by the Mosaic kernel itself from the operand that _pf_patch_kernel
+    builds. The forward must match the 64-bit reference, the primal under vjp
+    and a vmapped forward the batched forward bit-for-bit, the gradient the inverse
+    (formed from these factors by _pfinv); a member with a zero row and column
+    keeps its exact zero pivot (-inf, zero gradient), and the gradient of pf on
+    numerically rank n-2 inputs is the Pfaffian adjugate. Skipped where the kernel
+    does not apply."""
+    import dataclasses
+    from fermix import _common, _mgpu
+    from fermix._field import Field
+
+    kind = IDS[DTYPES.index(dtype)]
+    base = _common.TUNES[_common._arch()][kind]
+    cases = {
+        "blocks": (200, {}),
+        "mixed": (200, dict(pf_mgpu_min_m=96)),
+        "latency": (150, dict(latency_min_n=64)),
+    }
+    n, over = cases[mode]
+    tune = dataclasses.replace(base, **{"pf_mgpu_min_m": 0, **over})
+    layout_args = (n, _common.BLOCK, Field(dtype), "tf32x3", tune)
+    if _mgpu.mgpu_layout(*layout_args, pf=True) is None:
+        pytest.skip("the Mosaic GPU kernel needs a Hopper GPU and its jax release")
+    gen = np.random.default_rng(17)
+    S = skew(randn((3, n, n), dtype, gen))
+    S[2, 5, :] = 0.0  # exact zero pivot
+    S[2, :, 5] = 0.0
+    x = jnp.asarray(S)
+    f = lambda a: slogpf(a, skew_symmetrize=False)
+    _common.OVERRIDE = tune
+    try:
+        jax.clear_caches()
+        program = str(jax.make_jaxpr(f)(x))
+        assert "mpmd_map" in program
+        assert "_pf_patch_kernel" in program
+        assert ("_pf_update_kernel" in program) == (mode == "mixed")
+        s, l = map(np.asarray, f(x))
+        ref = [pf_ref64(S[i]) for i in range(2)]
+        assert_sign(s[:2], [r[0] for r in ref], dtype, log_tol(dtype, n))
+        assert np.max(np.abs(l[:2] - [r[1] for r in ref])) < log_tol(dtype, n)
+        assert s[2] == 0 and np.isneginf(l[2])
+        for batched, vmapped in zip(f(x), jax.vmap(f)(x)):
+            assert np.array_equal(np.asarray(batched), np.asarray(vmapped))
+        primal, vjp_fn = jax.vjp(f, x)
+        for direct, under_vjp in zip(f(x), primal):
+            assert np.array_equal(np.asarray(direct), np.asarray(under_vjp))
+        (g,) = vjp_fn((jnp.zeros_like(primal[0]), jnp.ones_like(primal[1])))
+        g = np.asarray(g)
+        inv = np.linalg.inv(ref64(S[:2]))
+        assert relerr(g[:2], 0.5 * np.swapaxes(inv, -1, -2)) < tol(dtype, 1e-3, 1e-9)
+        assert np.all(g[2] == 0)
+        if mode == "blocks":
+            # two blocks, one Mosaic update: the adjugate from the swap-order factors
+            R = skew_rank_deficient((2, 64, 64), dtype, gen)
+            R = R / np.abs(R).max()
+            pf_ns = lambda a: pf(a, skew_symmetrize=False)
+            ga = grad_real_sum(pf_ns, jnp.asarray(R))
+            adj = np.stack([pf_gradT64(r) for r in ref64(R)])
+            for k in range(len(R)):
+                assert relerr(ga[k], adj[k]) < tol(dtype, 1e-3, 1e-9)
     finally:
         _common.OVERRIDE = None
         jax.clear_caches()

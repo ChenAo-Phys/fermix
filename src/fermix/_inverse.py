@@ -11,6 +11,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu
 from ._field import where, dot, ld, st, mld, mst, _pcall
 from ._common import _next_pow2, _unit_lower_inv, _upper_inv, _full, _vec, _tune
+from ._common import _shared
 from ._lu import _lu_core
 
 
@@ -170,8 +171,9 @@ def _packed_lu(fac, fld, lat=False):
     but stale values right of it, so U_kk is recomputed as L_kk^-1 (raw pivot rows) from
     the snapshot taken before the block. U_k's trailing row block was written by the
     urow kernel into buffer (k+1)%2. Row maps compose as g_k = S_k[g_{k+1}] with
-    S_k = (identity | pivots | src_k)."""
-    bufs, pivs, srcs, snaps, b, N = fac
+    S_k = (identity | pivots | src_k). In the first nswap blocks (the Mosaic
+    update's) the panel's rows are not all in the pre-pivot order: see rows_k."""
+    bufs, pivs, srcs, snaps, nswap, b, N = fac
     B = bufs[0][0].shape[0]
     nb = N // b
     ar = jnp.broadcast_to(jnp.arange(N, dtype=jnp.int32), (B, N))
@@ -188,7 +190,21 @@ def _packed_lu(fac, fld, lat=False):
         for c in range(fld.k)
     )
     nleaf = N // LEAF
-    rows_k = lambda k: jnp.concatenate([ar[:, : k * b], gs[k][:, k * b :]], axis=1)
+
+    def rows_k(k):
+        """The row of block k's panel that holds each final row: its block-k index,
+        or, in the first nswap blocks (the Mosaic update's, whose patch kernel
+        swaps L rows: _mgpu._lu_patch_kernel), its index in the next block past
+        the head, and for a pivot row from past the head the head row that took
+        its place (src of that position)."""
+        r0, s0 = k * b, (k + 1) * b
+        if k >= nswap:
+            return jnp.concatenate([ar[:, :r0], gs[k][:, r0:]], axis=1)
+        head = gs[k][:, r0:s0]
+        moved = jnp.take_along_axis(srcs[k], head, axis=1)
+        head = jnp.where(head >= s0, moved, head)
+        return jnp.concatenate([ar[:, :r0], head, gs[k + 1][:, s0:]], axis=1)
+
     idx = jnp.stack([rows_k(k) for k in range(nb)], axis=1)  # (B, nb, N)
     tm = 64 if N % 64 == 0 else 32
     idx_spec = pl.BlockSpec((None, nb, N), lambda bi, i: (bi, 0, 0))
@@ -382,15 +398,30 @@ def _bgemm(
     block arrays[ia][ra:ra+K, ca:ca+M] / arrays[ib][rb:rb+Nn, cb:cb+K] instead. skew: a
     skew-symmetric square product (fresh output), computed on and below the diagonal
     only and mirrored (half the tensor-core work). dyn: pass the offsets as an operand
-    (latency mode), so that the GEMMs of one shape compile once."""
+    (latency mode), so that the GEMMs of one shape are traced, lowered and compiled
+    once (_shared)."""
+    offsets = dict(ra=ra, ca=ca, rb=rb, cb=cb, rc=rc, cc=cc)
+    dims = dict(fld=fld, M=M, Nn=Nn, K=K, prec=prec, alpha=alpha, beta=beta)
+    dims.update(ta=ta, tb=tb, skew=skew)
+    if not dyn:
+        return _bgemm_launch(None, arrays, ia=ia, ib=ib, ic=ic, at=offsets, **dims)
+    assert all(v % LEAF == 0 for v in offsets.values())
+    off = jnp.array(list(offsets.values()), jnp.int32)
+    return _shared(_bgemm_launch, ia=ia, ib=ib, ic=ic, at=None, **dims)(off, arrays)
+
+
+def _bgemm_launch(
+    off, arrays, *, ia, ib, ic, at, fld, M, Nn, K, prec, alpha, beta, ta, tb, skew
+):
+    """The call of _bgemm: the block offsets static (``at``: the dict of the six) or
+    as the (6,) int32 operand ``off`` (at None)."""
     Bn = arrays[0][0].shape[0]
     t = _tune(fld.kind)
-    offsets = dict(ra=ra, ca=ca, rb=rb, cb=cb, rc=rc, cc=cc)
     extra = []
-    if dyn:
-        assert all(v % LEAF == 0 for v in offsets.values())
-        extra = [(jnp.array(list(offsets.values()), jnp.int32), _off_spec(6))]
-        offsets = dict.fromkeys(offsets, None)
+    offsets = at
+    if at is None:
+        extra = [(off, _off_spec(6))]
+        offsets = dict.fromkeys(("ra", "ca", "rb", "cb", "rc", "cc"))
     if skew:
         assert M == Nn and ic is None and beta == 0.0
         tm = tn = min(t.inv_tile, _next_pow2(M))
@@ -497,6 +528,23 @@ def _permT(Z, g0, bad, n, fld):
     out_spec = pl.BlockSpec((None, n, n), lambda *idx: (idx[0], 0, 0))
     outs = [(fld.structs((B, n, n)), out_spec)]
     return _pcall(kern, ins, outs, (B, N // tm, N // tm), num_warps=4)[0]
+
+
+# ------------------------------------------ layout of a row-strip permutation gather
+def _gather_layout(g0, N, t):
+    """(q, tm, tn) of a row-strip permutation gather
+    (_pfinv._adj_perm): q = g0^-1 (the final position of each original row) padded
+    with zeros to a whole number of passes, tn columns per pass (the widest the
+    table's pf_perm_* allow on this matrix) and tm rows per program (a power of 2 up
+    to 32, which divides N)."""
+    tn = min(t.pf_perm_tn, _next_pow2(N))
+    tm = max(1, min(32, t.pf_perm_tile // tn))
+    B = g0.shape[0]
+    Nq = -(-N // tn) * tn
+    ar = jnp.broadcast_to(jnp.arange(N, dtype=jnp.int32), (B, N))
+    q = jnp.zeros((B, Nq), jnp.int32)
+    q = q.at[jnp.arange(B)[:, None], g0].set(ar, unique_indices=True)
+    return q, tm, tn
 
 
 def _lu_parts(A, n, fld, prec, unroll_steps, block, zero_singular=True):

@@ -36,6 +36,7 @@ from ._common import (
     _lat_warps,
     _Blk,
     _split_blk,
+    _per_class,
     isum,
     _argmax_chunks,
     _full,
@@ -46,6 +47,7 @@ from ._common import (
     _tune,
 )
 from ._lu import _sl_sign
+from ._mgpu import _pf_mgpu_call, mgpu_layout
 
 # ============================================================ pfaffian kernels
 # Layout invariant per block k (u, v in the block's compact numbering [r0, n)):
@@ -71,6 +73,7 @@ def _pf_panel_kernel(
     identity_phys=False,
     factors=False,
     use_gt=True,
+    swap=False,
 ):
     """Parlett-Reid block step on the m = n - r0 active indices (chunked register
     tiles given as (absolute start row, height); rows above r0 are dead, rows past n
@@ -90,7 +93,18 @@ def _pf_panel_kernel(
     use_gt=False (latency mode) drops the transposed copy gbufT: its store is a
     register-tile transpose through shared memory, 256 KB for an 8192-row tile (the
     A100 has 164 KB), and the corrections read the (h, 8) gbuf tiles instead (the same
-    8-term sums, so the value class is unchanged)."""
+    8-term sums, so the value class is unchanged).
+
+    ``swap`` (for the Mosaic trailing update, which needs contiguous tiles; with
+    identity_phys) orders the next block by a swap instead of a compaction: a row
+    past the block's first b positions that no pair used keeps its position, and the
+    positions the pair rows leave there are taken, in order, by the head rows that no
+    pair used. The pair steps -- pivots, tau, w -- are the same; what changes is the
+    row map src (the identity past s0 except at those positions), the parity, and
+    the outputs: physn[r0:r0 + b] holds the slot table of the displaced rows (see
+    _pf_swap_order) and posn is unused. The next matrix is M[src_i, src_j] -
+    (tau_i . w_j - w_i . tau_j) over the rows src; _mgpu._pf_patch_kernel builds
+    the update's operand from gbuf."""
     r0, rest = _split_blk(r0, rest)
     slo_ref, src_ref, physn_ref, posn_ref, gbuf_ref = rest[1:6]
     gbufT_ref = rest[6] if use_gt else None
@@ -256,6 +270,24 @@ def _pf_panel_kernel(
                 physv.append(phys_ref[rows(start, h)])
             else:
                 physv.append(plgpu.load(phys_ref.at[rows(start, h)], mask=inbs[c]))
+    if swap:
+        odd = _pf_swap_order(
+            (src_ref, physn_ref),
+            chunks=chunks,
+            trs=trs,
+            actives=actives,
+            unas=unas,
+            ranks=ranks,
+            n=n,
+            r0=r0,
+            b=b,
+            factors=factors,
+        )
+        sign = sign * lax.select(odd, minus, one)
+        write_sl(slo_ref, sign, logabs)
+        if par_ref is not None:
+            par_ref[0] = lax.select(odd, jnp.int32(1), jnp.int32(0))
+        return
     # ---- parity of the permutation
     # [assigned rows in assignment order, unassigned rows in index order]
     cb = lax.broadcasted_iota(jnp.int32, (b,), 0)
@@ -292,6 +324,64 @@ def _pf_panel_kernel(
     write_sl(slo_ref, sign, logabs)
     if par_ref is not None:
         par_ref[0] = lax.select(odd, jnp.int32(1), jnp.int32(0))
+
+
+def _pf_swap_order(refs, *, chunks, trs, actives, unas, ranks, n, r0, b, factors):
+    """The row order of the next block for the swap-order panel (see
+    _pf_panel_kernel, swap) from the panel's row masks, and its parity (a bool:
+    odd). Order: the pair rows in assignment order on the block's first b
+    positions, every other row in place, except that the positions the pair rows
+    leave past the head are taken, in order, by the head rows that no pair used.
+    Stores src (next position -> this block's row; with factors also the pair rows'
+    final positions) and, in physn[r0:r0 + b], the slot table of the displaced rows
+    for the kernels that move them: slot j < b / 2 holds the j-th open position and
+    slot b / 2 + j the head row that takes it, both -1 past the last one."""
+    src_ref, physn_ref = refs
+    s0 = r0 + b
+    hb = b // 2
+    cb = lax.broadcasted_iota(jnp.int32, (b,), 0)
+    rows = lambda start, h: _tile_rows(start, h, n)
+    assigned = [act & (~un) for act, un in zip(actives, unas)]
+    physn_ref[pl.ds(r0, b)] = jnp.full((b,), -1, jnp.int32)
+    plgpu.debug_barrier()
+    # the positions that open past the head, in order
+    cnt_h = 0
+    for tr, asg in zip(trs, assigned):
+        hole = asg & (tr >= b)
+        rank_h = jnp.cumsum(hole.astype(jnp.int32)) - 1 + cnt_h
+        slot = r0 + jnp.where(hole, rank_h, 0)
+        plgpu.store(physn_ref.at[slot], r0 + tr, mask=hole)
+        cnt_h = cnt_h + isum(hole)
+    plgpu.debug_barrier()
+    inv = 0
+    ordb = jnp.zeros((b,), jnp.int32)
+    cnt_a = 0
+    cnt_l = 0
+    for c, (start, h) in enumerate(chunks):
+        tr, asg, un = trs[c], assigned[c], unas[c]
+        rank_a = jnp.cumsum(asg.astype(jnp.int32)) - 1 + cnt_a
+        hit = (rank_a[None, :] == cb[:, None]) & asg[None, :]
+        ordb = ordb + isum(jnp.where(hit, ranks[c][None, :], 0), axis=1)
+        cnt_a = cnt_a + isum(asg)
+        # an unused head row lands past every pair row: one inversion per pair row
+        # above it (its pairs with the rows that stay in place cancel mod 2 against
+        # those of the pair row whose position it takes)
+        left = un & (tr < b)
+        rank_l = jnp.cumsum(left.astype(jnp.int32)) - 1 + cnt_l
+        slot = r0 + jnp.where(left, rank_l, 0)
+        dst = plgpu.load(physn_ref.at[slot], mask=left, other=0)
+        dst = jnp.where(left, dst, s0)
+        inv = inv + isum(jnp.where(left, b - (tr - rank_l), 0))
+        cnt_l = cnt_l + isum(left)
+        plgpu.store(src_ref.at[rows(start, h)], r0 + tr, mask=un & (tr >= b))
+        plgpu.store(src_ref.at[dst], r0 + tr, mask=left)
+        plgpu.store(physn_ref.at[slot + hb], r0 + tr, mask=left)
+        if factors:
+            # final position r0 + rank of the pair rows (a: 2 sg, p: 2 sg + 1)
+            plgpu.store(src_ref.at[r0 + ranks[c]], r0 + tr, mask=asg)
+    # inversions among the pair rows: assignment order against index order
+    pair = (cb[:, None] < cb[None, :]) & (ordb[:, None] > ordb[None, :])
+    return ((inv + isum(pair)) % 2) == 1
 
 
 def _pf_update_kernel(
@@ -392,6 +482,7 @@ def _pf_update_kernel(
         body()
 
 
+@_per_class
 def _pf_panel_call(
     P,
     phys,
@@ -407,9 +498,13 @@ def _pf_panel_call(
     num_warps,
     fresh,
     factors=False,
+    ident=False,
+    swap=False,
 ):
     """factors=True appends the pivots (B, b/2) and the parity (B, 1) to the outputs
-    and completes src for the pair rows (see _pf_panel_kernel)."""
+    and completes src for the pair rows (see _pf_panel_kernel). ident: the rows of P
+    are in the block's own order (always so for the first block; phys is then
+    unused); swap: the swap-order outputs."""
     B, n, _ = P[0].shape
     kern = functools.partial(
         _pf_panel_kernel,
@@ -419,9 +514,10 @@ def _pf_panel_call(
         b=b,
         bi=bi,
         layout=layout,
-        identity_phys=fresh,
+        identity_phys=fresh or ident,
         factors=factors,
         use_gt=not blk.lat,
+        swap=swap,
     )
     gbuf_spec = pl.BlockSpec((None, n, b), lambda *i: (i[0], 0, 0))
     gbufT_spec = pl.BlockSpec((None, b, n), lambda *i: (i[0], 0, 0))
@@ -458,6 +554,7 @@ def _pf_panel_call(
     return _pcall(kern, ins, outs, (B,), aliases=aliases, num_warps=num_warps)
 
 
+@_per_class
 def _pf_update_call(
     P,
     gbuf,
@@ -533,11 +630,16 @@ def _pf_run(A, n, fld, prec, upd_warps, factors):
     P, nb = _embed(A, n, _skew_pad, fld)
     N = P[0].shape[1]
     Q = sl = gbuf = gbufT = phys = None
+    ident = True  # the rows of P are in the block's own order (phi = identity)
     gbufs, srcs, ds, pars = [], [], [], []
     for k in range(nb):
         r0 = k * b
         last = k == nb - 1
         m = N - r0
+        # (tm, tn, slots) of the Mosaic trailing kernel (the swap-order block: the
+        # trailing matrix stays in place order), None for the Triton update. The
+        # Mosaic blocks come first, so they always find the rows in order.
+        mgpu = None if last else mgpu_layout(m - b, b, fld, prec, t, pf=True)
         if lat:
             layout = _lat_layout(m, r0, N)
             pw = _lat_warps(layout[0][1], t, pf=True)
@@ -549,6 +651,7 @@ def _pf_run(A, n, fld, prec, upd_warps, factors):
         panel_kw = dict(fld=fld, b=b, bi=bi, layout=layout, num_warps=pw)
         upd_kw = dict(fld=fld, b=b, bi=bi, tm=tm, tn=tn, prec=prec)
         upd_kw.update(num_warps=upd_warps, nt=nt)
+        swap = mgpu is not None
         outs = _pf_panel_call(
             P,
             phys,
@@ -558,6 +661,8 @@ def _pf_run(A, n, fld, prec, upd_warps, factors):
             blk=blk,
             fresh=(k == 0),
             factors=factors,
+            ident=ident,
+            swap=swap,
             **panel_kw,
         )
         P, sl, src, physn, posn, gbuf = outs[:6]
@@ -568,11 +673,22 @@ def _pf_run(A, n, fld, prec, upd_warps, factors):
             srcs.append(src)
             ds.append(outs[no])
             pars.append(outs[no + 1])
-        if not last:
+        if mgpu is not None:
+            # dynamic block offsets in both regimes: the update's two kernels then
+            # differ in their operands only, and the blocks of one grid class share
+            # one compiled kernel. physn is the swap panel's slot table.
+            ublk = blk if lat else _Blk(r0, True, m)
+            mgpu_kw = dict(fld=fld, blk=ublk, b=b, bi=bi, layout=mgpu)
+            mgpu_kw.update(nt=t.lu_mgpu_nt, tn=tn, num_warps=upd_warps)
+            Q, P = _pf_mgpu_call(P, Q, gbuf, src, physn, **mgpu_kw)
+        elif not last:
             upd_args = (P, gbuf, gbufT, src, physn, posn, Q)
-            Q = _pf_update_call(*upd_args, blk=blk, fresh=(k == 0), skip=True, **upd_kw)
-            P, Q = Q, P
-            phys = src  # phi_{k+1} = src_k
+            Q = _pf_update_call(
+                *upd_args, blk=blk, fresh=Q is None, skip=True, **upd_kw
+            )
+            ident = False
+        P, Q = Q, P
+        phys = src  # phi_{k+1} = src_k (unused while the rows are in order)
     assert sl is not None  # nb >= 1: the panel kernel always ran
     sign, logabs = _sl_sign(sl, fld), sl[:, fld.k]
     if factors:

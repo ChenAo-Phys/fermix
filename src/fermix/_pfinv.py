@@ -32,7 +32,7 @@ row leaves rank n-2): pf(S) S^-1 is affine in each pair entry, so that pivot is 
 to +1 and -1 and the two exact evaluations averaged (`_fallback._lifted_mean`, a rare
 lax.cond branch). Everything is formed from well-conditioned pieces and d_K enters
 linearly. Cost: L~^-1 by the block-recursive unit-lower inverse (N^3 / 3), one N^3
-sub-block GEMM for R, elementwise work and the permutation scatter -- less than the
+sub-block GEMM for R, elementwise work and the permutation gather -- less than the
 LU-based route it replaces (LU kernels + 1.67 N^3 inverse)."""
 
 import functools
@@ -49,7 +49,7 @@ from ._fallback import (
     _pf_value,
     _pivot_index,
 )
-from ._inverse import LEAF, _bgemm, _inv_unit_lower
+from ._inverse import LEAF, _bgemm, _gather_layout, _inv_unit_lower
 from ._pf import _pf_core_factors
 
 
@@ -157,26 +157,42 @@ def _pf_maps(srcs, b, N):
     return gs[0], idx
 
 
-# ---------------- adjugate assembly + P^T (.) P (2-D scatter), one pass, 4 warps
-def _adj_perm_kernel(r_ref, w_ref, v_ref, a_ref, g_ref, out_ref, *, n, tm):
-    """out[g0[f], g0[c]] = -(a1 R + a2 (w v^T - v w^T))[f, c] on the leading n x n
-    block: the adjugate formula of _fallback._pf_adj_blocks fused with the permutation
-    scatter (a single read of R). a_ref holds (a1, a2) per matrix."""
+# ------------------------ adjugate assembly + P^T (.) P (2-D gather), one pass
+def _adj_perm_kernel(r_ref, w_ref, v_ref, a_ref, q_ref, out_ref, *, n, tm, tn):
+    """out[i, j] = -(a1 R + a2 (w v^T - v w^T))[q[i], q[j]] on the n x n output: the
+    adjugate formula of _fallback._pf_adj_blocks fused with the permutation (a single
+    read of R). a_ref holds (a1, a2) per matrix, q the final position of each
+    original row. A gather, so the stores are contiguous, and one program writes tm
+    whole rows, tn columns per pass of its loop: the tm rows of R it gathers from
+    are then read whole, a wide pass using most of each memory sector while it is
+    cached (H100, 0.5 GB at n = 1024: 0.45 ms, a plain copy 0.4; a program per
+    64 x 64 tile, which uses one element of each sector it reads, 1.4 ms; the
+    scatter out[g0[f], g0[c]] of contiguous reads -- one element per sector
+    *written* -- 2.9 ms)."""
     i0 = pl.program_id(1) * tm
-    c0 = pl.program_id(2) * tm
-    tile = ld(r_ref, (pl.ds(i0, tm), pl.ds(c0, tm)))
-    wi = ld(w_ref, (pl.ds(i0, tm),))
-    wc = ld(w_ref, (pl.ds(c0, tm),))
-    vi = ld(v_ref, (pl.ds(i0, tm),))
-    vc = ld(v_ref, (pl.ds(c0, tm),))
+    ri = lax.broadcasted_iota(jnp.int32, (tm,), 0)
+    cj = lax.broadcasted_iota(jnp.int32, (tn,), 0)
+    rows = i0 + ri
+    rvalid = rows < n
+    qi = q_ref[pl.ds(i0, tm)]
+    wi = ld(w_ref, (qi,))
+    vi = ld(v_ref, (qi,))
     a1 = ld(a_ref, (0,))
     a2 = ld(a_ref, (1,))
-    rank2 = wi[:, None] * vc[None, :] - vi[:, None] * wc[None, :]
-    val = -(a1 * tile + a2 * rank2)
-    gi = g_ref[pl.ds(i0, tm)]
-    gc = g_ref[pl.ds(c0, tm)]
-    mask = (gi < n)[:, None] & (gc < n)[None, :]
-    mst(out_ref, (gi[:, None], gc[None, :]), val, mask=mask)
+
+    def strip(t, carry):
+        cols = t * tn + cj
+        qc = q_ref[pl.ds(t * tn, tn)]
+        tile = ld(r_ref, (qi[:, None], qc[None, :]))
+        wc = ld(w_ref, (qc,))
+        vc = ld(v_ref, (qc,))
+        rank2 = wi[:, None] * vc[None, :] - vi[:, None] * wc[None, :]
+        val = -(a1 * tile + a2 * rank2)
+        mask = rvalid[:, None] & (cols < n)[None, :]
+        mst(out_ref, (rows[:, None], cols[None, :]), val, mask=mask)
+        return carry
+
+    lax.fori_loop(0, -(-n // tn), strip, 0)
 
 
 def _adj_perm(R, w, v, a12, g0, n, fld):
@@ -184,12 +200,15 @@ def _adj_perm(R, w, v, a12, g0, n, fld):
     PT = -(a1 R + a2 (w v^T - v w^T)) (the padding rows g0 >= n are dropped); R, w, v
     as parts of (B, N, N) / (B, N), a12 the (B, 2) coefficients as parts."""
     B, N, _ = R[0].shape
-    tm = 64 if N % 64 == 0 else 32
-    kern = functools.partial(_adj_perm_kernel, n=n, tm=tm)
+    t = _tune(fld.kind)
+    q, tm, tn = _gather_layout(g0, N, t)
+    kern = functools.partial(_adj_perm_kernel, n=n, tm=tm, tn=tn)
     out_spec = pl.BlockSpec((None, n, n), lambda *idx: (idx[0], 0, 0))
     outs = [(fld.structs((B, n, n)), out_spec)]
-    ins = [(R, _full(N)), (w, _vec(N)), (v, _vec(N)), (a12, _vec(2)), (g0, _vec(N))]
-    return _pcall(kern, ins, outs, (B, N // tm, N // tm), num_warps=4)[0]
+    ins = [(R, _full(N)), (w, _vec(N)), (v, _vec(N)), (a12, _vec(2))]
+    ins.append((q, _vec(q.shape[1])))
+    grid = (B, -(-n // tm))
+    return _pcall(kern, ins, outs, grid, num_warps=t.pf_perm_warps)[0]
 
 
 # ------------------------------------------------------------------ driver
@@ -253,7 +272,7 @@ def _pf_parts(S, n, fld, prec, upd_warps, adjugate):
         # (half the GEMM work; measured 0.91x of the pf backward at n = 512)
         R = _bgemm((Y, DY), 0, 1, None, ta=True, skew=True, **at0, **dims)
         # w = R e_{a_K}, v = Y^T e_{a_K} (a_K = 2K); the assembly of
-        # -(a1 R + a2 (w v^T - v w^T)) is fused with the permutation scatter
+        # -(a1 R + a2 (w v^T - v w^T)) is fused with the permutation gather
         a1, a2, _ = _pf_adj_coeffs(dd, sgnP, K, adjugate)
         aK = (2 * K)[:, None]
         w = tuple(jnp.take_along_axis(Rc, aK[:, :, None], axis=2)[:, :, 0] for Rc in R)

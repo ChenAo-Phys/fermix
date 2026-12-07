@@ -38,6 +38,7 @@ from ._common import (
     _lat_warps,
     _Blk,
     _split_blk,
+    _per_class,
     isum,
     _argmax_chunks,
     _unit_lower_inv,
@@ -49,6 +50,7 @@ from ._common import (
     _lu_block,
     _tune,
 )
+from ._mgpu import _gemm_mgpu_call, mgpu_layout
 
 
 # ----------------------------------------------------------- inner panel (1 warp)
@@ -298,20 +300,23 @@ def _lu_update_body(p_ref, q_ref, piv_ref, rc, n, r0, bi, prec, lo, mid, hi, ch)
 
 
 # ------------------------------------------------------------------ urow (4 warps)
-def _lu_urow_kernel(p_ref, piv_ref, q_ref, *rest, n, r0, b, tn, prec):
+def _lu_urow_kernel(p_ref, piv_ref, q_ref, *rest, n, r0, b, tn, prec, ut=False):
     r0, rest = _split_blk(r0, rest)
-    del rest  # the aliased output
+    ut_ref = rest[1] if ut else None  # rest: the aliased output [, the U^T buffer]
+    del rest
     c0 = r0 + b + pl.program_id(1) * tn
-    args = (p_ref, piv_ref, q_ref, c0, n, r0, b, tn, prec)
+    args = (p_ref, piv_ref, q_ref, ut_ref, c0, n, r0, b, tn, prec)
     if not isinstance(r0, int):
         pl.when(c0 < n)(lambda: _lu_urow_body(*args))
         return
     _lu_urow_body(*args)
 
 
-def _lu_urow_body(p_ref, piv_ref, q_ref, c0, n, r0, b, tn, prec):
+def _lu_urow_body(p_ref, piv_ref, q_ref, ut_ref, c0, n, r0, b, tn, prec):
     """U_k = L_kk^-1 A[pivot rows, cols] by 16-row block forward substitution: the
-    pivot rows are gathered through piv and U goes to q_ref rows [r0, r0+b)."""
+    pivot rows are gathered through piv and U goes to q_ref rows [r0, r0+b). With
+    ut_ref the tiles are stored a second time, transposed, into the (n, b) buffer the
+    Mosaic trailing kernel reads (its tensor-core products take K-minor operands)."""
     bu = 16
     nblk = b // bu
     cj = lax.broadcasted_iota(jnp.int32, (tn,), 0)
@@ -329,6 +334,9 @@ def _lu_urow_body(p_ref, piv_ref, q_ref, c0, n, r0, b, tn, prec):
         Ui = dot(Linv, R, prec)
         U_list.append(Ui)
         mst(q_ref, (q_i, pl.ds(c0, tn)), Ui, mask=cmask)
+        if ut_ref is not None:
+            ut_idx = (pl.ds(c0, tn), pl.ds(i * bu, bu))
+            mst(ut_ref, ut_idx, Ui.T, mask=cvalid[:, None])
 
 
 # ------------------------------------------------------------------ gemm (4 warps)
@@ -395,8 +403,11 @@ def _lu_gemm_body(
 
 
 # ----------------------------------------------------------------------- calls
+# _per_class: in the latency mode the blocks of one tile class share the traced and
+# lowered call (the launchers take arrays, blk and hashable static keywords)
 
 
+@_per_class
 def _inner_call(
     P,
     Q,
@@ -470,6 +481,7 @@ def _fresh_wrapper(kern, p_ref, *rest, fld, lat):
     kern(p_ref, *state, *blk, po_ref, *state, src_ref)
 
 
+@_per_class
 def _update_call(P, Q, piv, *, fld, blk, b, bi, ch, prec, num_warps, lo, mid, hi):
     B, n, _ = P[0].shape
     m = blk.mp
@@ -492,18 +504,25 @@ def _update_call(P, Q, piv, *, fld, blk, b, bi, ch, prec, num_warps, lo, mid, hi
     return _pcall(kern, ins, outs, grid, aliases={0: 0}, num_warps=num_warps)[0]
 
 
-def _urow_call(P, piv, Q, *, fld, blk, b, tn, prec, num_warps):
-    """The U_k rows of the block into Q."""
+@_per_class
+def _urow_call(P, piv, Q, *, fld, blk, b, tn, prec, num_warps, ut):
+    """The U_k rows of the block into Q; returns (Q, UT), UT being U_k^T as a fresh
+    (B, n, b) buffer (rows [r0 + b, n) written) with ``ut`` and None without."""
     B, n, _ = P[0].shape
     nct = -(-(blk.mp - b) // tn)
     kw = dict(n=n, r0=blk.r0, b=b, tn=tn, prec=prec)
-    kern = functools.partial(_lu_urow_kernel, **kw)
+    kern = functools.partial(_lu_urow_kernel, ut=ut, **kw)
     ins = [(P, _full(n)), (piv, _vec(b)), (Q, _full(n))] + blk.ins()
     outs = [(fld.structs((B, n, n)), _full(n))]
+    if ut:
+        ut_spec = pl.BlockSpec((None, n, b), lambda *idx: (idx[0], 0, 0))
+        outs.append((fld.structs((B, n, b)), ut_spec))
     grid = (B, blk.grid(nct))
-    return _pcall(kern, ins, outs, grid, aliases={2: 0}, num_warps=num_warps)[0]
+    res = _pcall(kern, ins, outs, grid, aliases={2: 0}, num_warps=num_warps)
+    return res[0], (res[1] if ut else None)
 
 
+@_per_class
 def _gemm_call(P, Q, src, *, fld, blk, b, tm, tn, prec, num_warps, nt=1, stages=1):
     B, n, _ = P[0].shape
     mrem = blk.mp - b
@@ -545,8 +564,9 @@ def _lu_core(A, n, fld, prec, unroll_steps, block=None, factors=False) -> tuple:
     """Blocked LU of the (B, n, n) batch given as parts; returns (sign, logabs) as
     values (sign a CVal for complex fields) and, with factors=True, also the raw
     material for the packed LU (see _packed_lu): the two ping-pong buffers, per-block
-    pivot rows / compaction maps and a snapshot of each block's panel columns taken
-    before its factorisation (the pivot rows' U part is recomputed from it).
+    pivot rows / compaction maps, a snapshot of each block's panel columns taken
+    before its factorisation (the pivot rows' U part is recomputed from it) and the
+    number of leading blocks with the Mosaic update (which moves L rows).
     unroll_steps=None / block=None take the architecture table's choice."""
     t = _tune(fld.kind)
     b = _lu_block(n, t) if block is None else block
@@ -561,6 +581,7 @@ def _lu_core(A, n, fld, prec, unroll_steps, block=None, factors=False) -> tuple:
     N = P[0].shape[1]
     base_kw = dict(fld=fld, b=b, bi=bi, unroll_steps=unroll_steps)
     Q = pos = sl = piv = src = None
+    nswap = 0  # the leading blocks with the Mosaic update, whose L rows it moved
     pivs, srcs, snaps = [], [], []
     for k in range(nb):
         r0 = k * b
@@ -595,12 +616,24 @@ def _lu_core(A, n, fld, prec, unroll_steps, block=None, factors=False) -> tuple:
             pivs.append(piv)
             srcs.append(src)
         if not last:
+            # (tm, tn, slots) of the Mosaic trailing kernel, None for the Triton GEMM
+            mgpu = mgpu_layout(m - b, b, fld, prec, t)
             urow_kw = dict(fld=fld, blk=blk, b=b, tn=t.lu_urow_tn, prec=prec)
-            urow_kw.update(num_warps=t.lu_urow_warps)
+            urow_kw.update(num_warps=t.lu_urow_warps, ut=mgpu is not None)
             gemm_kw = dict(fld=fld, blk=blk, b=b, tm=t.lu_gemm_tm, tn=t.lu_gemm_tn)
             gemm_kw.update(prec=prec, nt=t.lu_gemm_nt, stages=t.lu_gemm_stages)
-            Q = _urow_call(P, piv, Q, **urow_kw)
-            Q = _gemm_call(P, Q, src, num_warps=t.lu_gemm_warps, **gemm_kw)
+            Q, UT = _urow_call(P, piv, Q, **urow_kw)
+            if mgpu is None:
+                Q = _gemm_call(P, Q, src, num_warps=t.lu_gemm_warps, **gemm_kw)
+            else:
+                # dynamic block offsets in both regimes: the update's two kernels
+                # then differ in their operands only, and the blocks of one grid
+                # class share one compiled kernel
+                ublk = blk if lat else _Blk(r0, True, m)
+                mgpu_kw = dict(fld=fld, blk=ublk, b=b, layout=mgpu, nt=t.lu_mgpu_nt)
+                mgpu_kw.update(tn=t.lu_urow_tn, num_warps=t.lu_urow_warps)
+                Q, P = _gemm_mgpu_call(P, Q, UT, pos, **mgpu_kw)
+                nswap += 1
             P, Q = Q, P
     assert sl is not None  # nb >= 1: the panel kernels always ran
     sign = _sl_sign(sl, fld)
@@ -608,7 +641,7 @@ def _lu_core(A, n, fld, prec, unroll_steps, block=None, factors=False) -> tuple:
     if factors:
         # bufs[k % 2] holds the panel of block k
         bufs = (P, Q) if (nb - 1) % 2 == 0 else (Q, P)
-        return sign, logabs, (bufs, pivs, srcs, snaps, b, N)
+        return sign, logabs, (bufs, pivs, srcs, snaps, nswap, b, N)
     return sign, logabs
 
 
