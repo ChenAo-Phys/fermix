@@ -1,30 +1,31 @@
 # fermix — developer / agent guide
 
 Batched `slogdet` / `slogpf` / `det` / `pf` for float32 / float64 / complex64 / complex128 on CUDA GPUs: Pallas
-(Triton) kernels, a Mosaic GPU trailing update on Hopper, a generic XLA fallback elsewhere, singular-safe
-gradients. Read this before touching the kernels. Local, untracked notes: `CLAUDE.local.md` (status, conclusions,
-dead ends, gotchas), `benchmark_data.md` (timing tables), `notes_history.md` (the full dated record). `docs/` is
-reserved for user-facing documentation.
+(Triton) kernels (one register tile per matrix up to n = 32, blocked above), a Mosaic GPU trailing update on
+Hopper, a generic XLA fallback elsewhere, singular-safe gradients. Read this before touching the kernels. Local,
+untracked notes: `CLAUDE.local.md` (status, conclusions, dead ends, gotchas), `benchmark_data.md` (timing tables),
+`notes_history.md` (the full dated record). `docs/` is reserved for user-facing documentation.
 
 ## Layout
 
 | file | contents |
 |---|---|
-| `src/fermix/api.py` | public functions (`return_inv=True` appends the inverse), dtype/device check, jaxlib gate of the 64-bit kernels (`_F64_DOT_JAXLIB`), `FermixFallbackWarning`, jitted dispatch |
+| `src/fermix/api.py` | public functions (`return_inv=True` appends the inverse), dtype/device check, jaxlib gate of the 64-bit kernels (`_F64_DOT_JAXLIB`), `FermixFallbackWarning` (off a GPU only for n > 32), jitted dispatch |
 | `src/fermix/_field.py` | `Field` (dtype, component dtype, k = 1 or 2 components), `CVal` (complex value as (re, im)), dtype-agnostic value ops, ref access (`ld` / `st` / `mld` / `mst`), `_pcall` |
-| `src/fermix/_diff.py` | `custom_jvp` cores of the four functions and of their `return_inv` forms (`*_inv_diff`), `_det_gradT`, `_pf_grad_parts`, kernel / generic switch (`lax.platform_dependent`) |
+| `src/fermix/_diff.py` | `custom_jvp` cores of the four functions, of their `return_inv` forms (`*_inv_diff`) and of the det / pf adjugates (`*_adj_diff`), `_det_gradT`, `_pf_grad_parts`, path choice (`_tiled`) and kernel / generic switch (`lax.platform_dependent`) |
+| `src/fermix/_tile.py` | single-tile kernels for n ≤ 32: one program per matrix on one 8 / 16 / 32-row register tile; elimination / Gauss–Jordan (`_lu_tile_kernel`, value-only on column strips: `_lu_value_steps`), Parlett–Reid with its inverse and adjugate (`_pf_tile_kernel`); design in the module docstring |
 | `src/fermix/_lu.py` | blocked LU kernels (inner panel, inter-panel update, U-row, trailing GEMM), `_lu_core` (`factors=True`) |
 | `src/fermix/_pf.py` | blocked Parlett–Reid kernels (pair-step panel in compacting or swap row order, mirrored lower-triangle update), `_pf_core` |
 | `src/fermix/_mgpu.py` | Mosaic GPU trailing update (TMA + TF32 `wgmma`) for the LU and the Parlett–Reid, its Triton patch kernels, per-block dispatch `mgpu_layout`, shared-memory budget `trail_layout`; design in the module docstring |
 | `src/fermix/_inverse.py` | packed-LU assembly, diagonal-block kernels, sub-block GEMM `_bgemm`, block-recursive inverse, `_permT` (A⁻ᵀ, gradients) / `_perm` (A⁻¹, `return_inv`), `_lu_parts` |
 | `src/fermix/_pfinv.py` | pf / slogpf backward from the forward's factors: L̃ assembly, `Y = L̃⁻¹`, `R = Yᵀ D̃⁻¹ Y`, stable Pfaffian adjugate, permutation gather `_adj_perm`; derivation in the module docstring |
 | `src/fermix/_fallback.py` | generic XLA paths: `slogdet`, masked Parlett–Reid `slogpf`, `_lu_parts_generic`, `_lu_masked` (exact LU for singular batches), `_pf_parts_generic`, shared adjugate formula `_pf_adj_blocks` |
-| `src/fermix/_poly.py` | explicit polynomials (det n ≤ 4, pf n ≤ 6) |
+| `src/fermix/_poly.py` | explicit polynomials (det n ≤ 2, pf n ≤ 4: larger ones lose digits, see its docstring) |
 | `src/fermix/_common.py` | launch tables (`Tune`, `TUNES[arch][kind]`, `_derive`, `OVERRIDE`), layout cost model, register triangular inverses, padding, `batch_any`, dynamic-offset launchers (`_Blk`, `_shared`, `_per_class`) |
 | `tests/test_fermix.py` | suite over the four dtypes (CUDA: the kernels; elsewhere: the generic path, ~2 min); enables `jax_enable_x64` at import |
 | `.github/workflows/` | CI: black + pyright (`lint.yml`), pytest on CPU, also at the floor jax 0.7.1 (`tests.yml`) |
 | `plots/` | **tracked** README figures (`.pdf` + `.png`), written by `benchmarks/plot_benchmark.py` from `benchmark_data.md` §1 |
-| `benchmarks/` | untracked tooling: `bench.py` / `sweep_n.py` (timings, n-sweep tables), `large_n.py` (n ≥ 2048 vs cuSOLVER), `tune.py` (`Tune` sweeps), `vmap_bench.py`, `mgpu_bench.py` (Mosaic vs Triton; `--func`, `--micro`), `gated_run.py` / `idle_stages.sh` / `archive_stages.py` (timing in idle-GPU windows), `compile_time.py` / `compile_kernels.py` / `compile_probe.py` / `lower_profile.py` / `hlo_cmp.py` (compile time, compiled-program diff), `perm_bench.py`, `pf_accuracy.py` / `lu_accuracy.py` / `pf_singular.py` (errors vs 64-bit), `removed_variants_2026-12-01.tar.gz` |
+| `benchmarks/` | untracked tooling: `bench.py` / `sweep_n.py` (timings, n-sweep tables), `large_n.py` (n ≥ 2048 vs cuSOLVER), `tune.py` (`Tune` sweeps), `vmap_bench.py`, `mgpu_bench.py` (Mosaic vs Triton; `--func`, `--micro`), `gated_run.py` / `idle_stages.sh` / `archive_stages.py` (timing in idle-GPU windows), `compile_time.py` / `compile_kernels.py` / `compile_probe.py` / `lower_profile.py` / `hlo_cmp.py` (compile time, compiled-program diff), `perm_bench.py`, `pf_accuracy.py` / `lu_accuracy.py` / `pf_singular.py` (errors vs 64-bit), `small_bench.py` (n ≤ 32: this tree vs a reference tree vs lrux's fused kernels), `tile_tune.py` / `tile_micro.py` (launch variants and register-tile primitive costs of `_tile`), `tile_check.py` / `small_check.py` (its bit-identity sweep and B = 4096 check), `removed_variants_2026-12-01.tar.gz` |
 
 Origin: `Hubbard_Next_Neighbor_SC/project/fast_linalg/fastslog.py` (frozen); develop here.
 
@@ -61,7 +62,8 @@ Origin: `Hubbard_Next_Neighbor_SC/project/fast_linalg/fastslog.py` (frozen); dev
   `fld.rscalar` (NumPy scalars, so x64 never changes a constant). Index arithmetic is int32
   (`lax.argmax(..., jnp.int32)`; Triton rejects int64). float64 dots need M ≥ 16, N ≥ 8, K ≥ 16 and are always
   IEEE fp64.
-- **Forward and backward agree bit-for-bit; the forward's efficiency comes first.** The `custom_jvp` rules return
+- **Forward and backward agree bit-for-bit; the forward's efficiency comes first** (the forward of a
+  `return_inv=True` call being value and inverse together, see below). The `custom_jvp` rules return
   their own primal (slogdet / det from the gradient's LU, slogpf / pf from `_pf_core(factors=True)`), so every
   shared configuration (block, tiles, warps, precision, padding, Mosaic or Triton per block) is resolved the same
   way in both, from n and dtype only — never from B, which is 1 under `jax.vmap`. Never give the backward its own
@@ -70,14 +72,40 @@ Origin: `Hubbard_Next_Neighbor_SC/project/fast_linalg/fastslog.py` (frozen); dev
 - **Adjugate gradients (det, pf) come from one factorisation**: det from the packed LU's own diagonal, pf's
   adjugate from the Parlett–Reid factors (an LU of S has a non-skew backward error). Tests:
   `test_det_grad_near_singular`, `test_pf_grad_near_singular`.
-- **`return_inv` returns the gradient's own inverse.** slogdet / det: `_lu_parts(transpose=False)`, the same Z as
-  the gradient, gathered untransposed by `_perm` (a row-strip gather like `_adj_perm`) instead of transposed by
-  `_permT`; slogpf / pf: `_pf_parts`'s S⁻¹ (adjugate=False). pf's jvp needs the adjugate and S⁻¹ together
-  (`inverse=True`); S⁻¹ is formed outside the second-zero `lax.cond`, with the forward's op sequence. The inverse
-  is zero for an exact zero pivot (det masks it after `_det_gradT`, which needs U~⁻¹ unmasked). The slog jvp rules
-  are written in f's own outputs (second derivatives work); det / pf keep their adjugate tangent from the factors.
-  The inverse's tangent −A⁻¹ dA A⁻¹ uses `Precision.HIGHEST` matmuls (XLA's default is TF32 for float32 on GPU).
-  Tests: `test_return_inv_values`, `test_return_inv_derivatives`, `test_return_inv_singular_and_odd_n`.
+- **`return_inv=True` is a forward of its own.** Its forward is the value *and* the inverse, from one
+  factorisation, and its path is the fastest for that pair, chosen in `api` separately from the plain call's
+  (`_tile_max`: `Tune.lu_tile_inv_max_n` / `pf_tile_inv_max_n`, and the pf tile orientation
+  `pf_tile_inv_tr_min`); its jvp rules return its own outputs. Where both calls take the same path (always past
+  n = 32 and off a GPU) the value is the plain call's bit-for-bit and the inverse is the gradient's own:
+  slogdet / det `_lu_parts(transpose=False)`, the same Z as the gradient, gathered untransposed by `_perm` (a
+  row-strip gather like `_adj_perm`) instead of transposed by `_permT`; slogpf / pf `_pf_parts`'s S⁻¹
+  (adjugate=False). pf's jvp needs the adjugate and S⁻¹ together (`inverse=True`); S⁻¹ is formed outside the
+  second-zero `lax.cond`, with the forward's op sequence. The inverse is zero for an exact zero pivot (det masks
+  it after `_det_gradT`, which needs U~⁻¹ unmasked). The inverse's tangent −A⁻¹ dA A⁻¹ uses `Precision.HIGHEST`
+  matmuls (XLA's default is TF32 for float32 on GPU). Tests: `test_return_inv_values` (path-aware: `same_path`),
+  `test_return_inv_derivatives`, `test_return_inv_singular_and_odd_n`.
+- **No jvp rule runs a kernel** (a Pallas kernel has no JVP: "JVP with aliasing not supported", also for the
+  untaken branch of a `lax.cond`). Past the polynomials a rule takes the inverse from `*_inv_diff` or, for det /
+  pf, value and adjugate from `*_adj_diff`: `custom_jvp` functions whose own rules are written in their outputs
+  (the adjugate's through the `inverse=True` instance: d adj = d det A⁻¹ − adj dA A⁻¹), so any order of
+  differentiation is one kernel run plus matrix products. det / pf keep the exact first derivative at a singular
+  matrix; their higher ones lose the terms formed with its (zero) inverse. Test: `test_second_derivatives`.
+- **Up to n = 32: one register tile per matrix, one kernel per call** (`_tile.py`). The limits are where the
+  call's *forward* stops winning: for a plain call (the value; its gradient follows) `Tune.lu_tile_max_n` = 32 /
+  16 / 16 / 8 for f32 / f64 / c64 / c128 and `pf_tile_max_n` = 32; for `return_inv=True` (value with inverse)
+  `lu_tile_inv_max_n` = `pf_tile_inv_max_n` = 32. `api` resolves the path (`fast` = "tile") per call.
+  The value-only kernel and the ones that also return the inverse or the adjugate make the same pivots and form
+  (sign, logabs) from them with the same code (`_lu_write_sl`; the Parlett–Reid loop is shared outright) — the
+  bit-identity of a plain forward and its gradient depends on it. What must stay shared between those: the pf
+  orientation (`Tune.pf_tile_tr_min`: rows and columns of the stored tile differ in the last bit; a
+  `return_inv=True` call has `pf_tile_inv_tr_min` for its two kernels) and every operation on the
+  not-yet-eliminated entries; what may differ: the warps (`pf_tile_warps` / `pf_tile_inv_warps`: the only float
+  reduction feeding the value sums one (N ≤ 32,) vector, whose order has not depended on them on any GPU tried)
+  and the value-only LU's column strips. Singular cases are decided per matrix inside the kernel (no `lax.cond`): det's adjugate for one or two
+  zero pivots from a column and a row of the Gauss–Jordan result, pf's from the isolated smallest pivot, a second
+  zero pivot by the mean of two lifted passes. Explicit polynomials only for det n ≤ 2 and pf n ≤ 4. Tests:
+  `test_single_tile_sizes`, `test_small_n_is_one_kernel`, `test_small_n_is_accurate_when_ill_conditioned`; check a
+  kernel change with `benchmarks/tile_check.py` (bit-identity over the three tiles and four dtypes) on a GPU.
 - **Cheap under `jax.vmap`.** Inside a vmap each call has B = 1, and a `lax.cond` on a batched predicate becomes a
   `select` that runs both branches: batch-level predicates go through `_common.batch_any` (a `custom_vmap` that also
   reduces over the mapped axis); the branches must agree wherever both are valid. Batch-level float reductions that
@@ -86,10 +114,13 @@ Origin: `Hubbard_Next_Neighbor_SC/project/fast_linalg/fastslog.py` (frozen); dev
   the loop (XLA's CPU backend fuses multiply-adds differently per compiled loop body). No (B, N, N) XLA reductions
   (their GPU compile blows up with B and N). Test: `test_vmap_matches_batched` (a few ulp off on aarch64 with jax
   0.7.1 only: XLA fusion); benchmark `benchmarks/vmap_bench.py`.
-- **Generic dispatch at both ends of n.** slogdet / det take the generic cuSOLVER path for
-  n ≤ `Tune.lu_generic_max_n` and n > `Tune.lu_generic_above_n` (the wide kinds at large n; never float32); det's
-  "small" mode there reruns the kernels only for a batch with an exact zero pivot. Dispatch depends on n and dtype,
-  never B. slogpf / pf always use the kernels.
+- **Generic dispatch between the tile and the blocks, and at large n.** slogdet / det take the generic cuSOLVER
+  path from the call's tile limit up to n = `Tune.lu_generic_max_n` (the wide kinds only: a plain call at 17–40 /
+  17–48 / 9–48 for f64 / c64 / c128, `return_inv=True` at 33–40 / 33–48 / 33–48) and for
+  n > `Tune.lu_generic_above_n` (the wide kinds at large n; never float32); det's "small" mode
+  there reruns the blocked kernels only for a batch with an exact zero pivot. Dispatch depends on n and dtype,
+  never B. slogpf / pf always use the kernels. Off a GPU the generic path is silent up to n = 32
+  (`test_small_n_does_not_warn`).
 - **float64 / complex128 kernels need jax ≥ 0.9.2** (older Triton cannot lower an f64 `tt.dot`). Below
   `api._F64_DOT_JAXLIB` `_use_kernels` warns and the 64-bit kinds take the generic path with **no `pallas_call` in
   the program** (an untaken cond branch is still compiled); det runs its "xla" mode, with the zero-pivot gradient

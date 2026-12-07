@@ -215,9 +215,10 @@ def test_det_pf_values_batch_dims_and_odd_n(dtype):
 @dtypes
 def test_output_dtypes(dtype):
     """sign / det / pf carry the input dtype and logabs the real dtype on every path:
-    the polynomials (n = 4), the kernels or the generic path (n = 12), odd n."""
+    the explicit formulas (n = 2), the single-tile kernels or the generic path
+    (n = 12), the blocked kernels (n = 36), odd n."""
     real = np.finfo(dtype).dtype
-    for n in (4, 12):
+    for n in (2, 12, 36):
         A = jnp.asarray(randn((2, n, n), dtype))
         s, l = slogdet(A)
         assert s.dtype == dtype and l.dtype == real
@@ -311,20 +312,25 @@ def test_prec_option(dtype):
 # ------------------------------------------------------------ gradients, regular
 @dtypes
 def test_slogdet_grad_and_jvp(dtype):
+    """Own generator (the shared rng's draw depends on which tests ran before), and
+    the tangents compared on the scale of tr(A^-1 dA): its real part alone can be
+    small next to the imaginary one (1.18 - 41.4i failed an absolute 1e-4 by 5e-4)."""
     n = 48
     rt = rel_tol(dtype)
-    A = shifted((4, n, n), dtype, 3)
+    gen = np.random.default_rng(22)
+    A = shifted((4, n, n), dtype, 3, gen)
     g = grad_real_sum(lambda a: slogdet(a)[1], jnp.asarray(A))
     inv = np.linalg.inv(ref64(A))
     assert relerr(g, np.swapaxes(inv, -1, -2)) < rt
-    dA = randn(A.shape, dtype)
+    dA = randn(A.shape, dtype, gen)
     (s, _), (ds, dl) = jax.jvp(slogdet, (jnp.asarray(A),), (jnp.asarray(dA),))
     tr = np.einsum("bij,bji->b", inv, ref64(dA))
-    assert np.allclose(np.asarray(dl), tr.real, rtol=rt, atol=rt)
+    scale = rt * np.abs(tr).max()
+    assert np.allclose(np.asarray(dl), tr.real, rtol=rt, atol=scale)
     if is_complex(dtype):
         # the phase moves with Im tr(A^-1 dA): jnp.linalg.slogdet's convention
         ref_ds = 1j * tr.imag * np.asarray(s)
-        assert np.allclose(np.asarray(ds), ref_ds, rtol=rt, atol=rt)
+        assert np.allclose(np.asarray(ds), ref_ds, rtol=rt, atol=scale)
     else:
         assert np.all(np.asarray(ds) == 0)
 
@@ -375,15 +381,17 @@ def test_slogpf_grad(n, dtype):
     assert relerr(g, 0.5 * np.swapaxes(np.linalg.inv(S), -1, -2)) < rel_tol(dtype)
 
 
-@pytest.mark.parametrize("n", [16, 40])
+@pytest.mark.parametrize("n", [16, 24, 40])
 @dtypes
 def test_grad_primal_is_bit_identical_to_forward(n, dtype):
     """slogdet's custom_jvp returns the (sign, logabs) of the gradient's own LU, so that
     LU has to use the same block size as the forward; the value seen under
-    differentiation is then bit-identical to a plain call. n = 16 is the small-n range
-    where slogdet takes the generic (cuSOLVER) path on a GPU, n = 40 the kernels;
-    test_n192_forward_and_grad repeats the check at n = 192, where a forward-only block
-    switch would differ (64 vs 32 on Hopper)."""
+    differentiation is then bit-identical to a plain call. n = 16 and 24 run the
+    single-tile kernels on a GPU (the value-only kernel and the one with the inverse
+    make the same pivots; 24 is the 32-row tile, where the two may run on different
+    warps), n = 40 the blocked kernels or, for the wide dtypes, the generic (cuSOLVER)
+    path; test_n192_forward_and_grad repeats the check at n = 192, where a forward-only
+    block switch would differ (64 vs 32 on Hopper)."""
     gen = np.random.default_rng(11)  # not the shared rng: keeps the other tests' data
     A = shifted((3, n, n), dtype, 3, gen)
     dA = jnp.asarray(randn(A.shape, dtype, gen))
@@ -394,12 +402,13 @@ def test_grad_primal_is_bit_identical_to_forward(n, dtype):
             assert np.array_equal(np.asarray(direct), np.asarray(under_jvp))
 
 
-@pytest.mark.parametrize("n", [4, 6])
+@pytest.mark.parametrize("n", [2, 4, 6])
 @dtypes
 def test_tiny_n_grad_primal_is_bit_identical_to_forward(n, dtype):
-    """The same for the polynomial path: det / pf return the polynomial itself, exactly
-    what their jvp rule returns (sign * exp(log|poly|) used to differ by 1-2 ulp).
-    n = 6 is past the det polynomial, so slogdet / det go through the kernels there."""
+    """The same for the explicit formulas (det n <= 2, pf n <= 4): det / pf return the
+    polynomial itself, exactly what their jvp rule returns (sign * exp(log|poly|) used
+    to differ by 1-2 ulp), and just past them, on the smallest single tile (det and
+    its adjugate kernel at n = 4, 6; pf at n = 6)."""
     gen = np.random.default_rng(12)
     A = randn((3, n, n), dtype, gen)
     dA = jnp.asarray(randn(A.shape, dtype, gen))
@@ -413,21 +422,26 @@ def test_tiny_n_grad_primal_is_bit_identical_to_forward(n, dtype):
 @dtypes
 def test_generic_branch_grad_primal_matches_forward(dtype):
     """A committed CPU array inside a traced call is lowered to the generic path while
-    the call was traced as "fast": there the gradient's LU parts carry the kernels'
-    padded size N > n. The padding is an exact identity embedding of the unpadded
-    factorisation, so it must not move the value the jvp returns."""
-    n = 12  # the gradient's parts are assembled at N = 32
+    the call was traced as "fast": there the gradient's LU parts carry the blocked
+    kernels' padded size N > n (n = 52: assembled at N = 64). The padding is an exact
+    identity embedding of the unpadded factorisation, so it must not move the value
+    the jvp returns. n = 12: the generic branch of the single-tile kernels (no
+    padding, and no warning for a direct call at that size)."""
     cpu = jax.devices("cpu")[0]
     gen = np.random.default_rng(13)
-    A = shifted((3, n, n), dtype, 2, gen)
-    dA = jax.device_put(jnp.asarray(randn(A.shape, dtype, gen)), cpu)
-    for f, a in ((slogdet, A), (slogpf, skew(A))):
-        x = jax.device_put(jnp.asarray(a), cpu)
-        primal, _ = jax.jvp(f, (x,), (dA,))
-        with pytest.warns(FermixFallbackWarning):
-            direct = f(x)
-        for d, pr in zip(jax.tree.leaves(direct), jax.tree.leaves(primal)):
-            assert np.array_equal(np.asarray(d), np.asarray(pr))
+    for n in (12, 52):
+        A = shifted((3, n, n), dtype, 2, gen)
+        dA = jax.device_put(jnp.asarray(randn(A.shape, dtype, gen)), cpu)
+        for f, a in ((slogdet, A), (slogpf, skew(A))):
+            x = jax.device_put(jnp.asarray(a), cpu)
+            primal, _ = jax.jvp(f, (x,), (dA,))
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                direct = f(x)
+            warned = any(issubclass(w.category, FermixFallbackWarning) for w in caught)
+            assert warned == (n > 32)
+            for d, pr in zip(jax.tree.leaves(direct), jax.tree.leaves(primal)):
+                assert np.array_equal(np.asarray(d), np.asarray(pr))
 
 
 @dtypes
@@ -497,7 +511,7 @@ def rank_deficient(shape, dtype, gen=None):
     return A.astype(dtype)
 
 
-@pytest.mark.parametrize("n", [8, 24])
+@pytest.mark.parametrize("n", [8, 24, 40])
 @dtypes
 def test_det_grad_near_singular(n, dtype):
     """Numerically rank n-1 inputs (a round-off pivot, no singular branch): d det/dA
@@ -511,7 +525,7 @@ def test_det_grad_near_singular(n, dtype):
         assert relerr(g[k], ref[k]) < tol(dtype, 1e-4, 1e-9)
 
 
-@pytest.mark.parametrize("n", [4, 8, 14])
+@pytest.mark.parametrize("n", [4, 8, 14, 36])
 @dtypes
 def test_pf_grad_singular(n, dtype):
     """Zero row/column (rank n-2), zero matrix, two zero rows/columns (still rank n-2:
@@ -550,7 +564,7 @@ def skew_rank_deficient(shape, dtype, gen=None):
     return S - np.swapaxes(S, -1, -2)
 
 
-@pytest.mark.parametrize("n", [8, 24])
+@pytest.mark.parametrize("n", [8, 24, 36])
 @dtypes
 def test_pf_grad_near_singular(n, dtype):
     """Numerically rank n-2 inputs: d pf/dS must be the Pfaffian adjugate to working
@@ -566,7 +580,7 @@ def test_pf_grad_near_singular(n, dtype):
 
 # ------------------------------------------------------------ return_inv
 def assert_same(u, v, dtype, exact):
-    """Bit-for-bit, or (exact=False: the explicit polynomials, n <= 6) to an ulp: XLA's
+    """Bit-for-bit, or (exact=False: the explicit polynomials, n <= 4) to an ulp: XLA's
     CPU backend rounds log|p| of a complex p differently per program (fusion), the plain
     calls' own gradient primal included."""
     u, v = np.asarray(u), np.asarray(v)
@@ -575,6 +589,27 @@ def assert_same(u, v, dtype, exact):
     else:
         e = tol(dtype, 1e-6, 1e-14)
         assert np.allclose(u, v, rtol=e, atol=e)
+
+
+def same_path(plain, n, dtype):
+    """Whether f(return_inv=True) and the plain f factorise alike on this backend, so
+    that their values agree bit-for-bit: always off a CUDA GPU and past n = 32. Up to
+    there the single-tile kernels have a limit -- and for the Pfaffian a tile
+    orientation -- of their own for value with inverse, which is that call's forward
+    (slogdet / det of the wide dtypes run cuSOLVER's LU from 17 or 9 rows for the
+    value alone, the tile up to 32 with the inverse)."""
+    if jax.default_backend() != "gpu" or n > 32:
+        return True
+    from fermix import _common
+    from fermix._tile import _tile
+
+    t = _common._tune(IDS[DTYPES.index(dtype)])
+    if plain in (slogdet, det):
+        return (n <= t.lu_tile_max_n) == (n <= t.lu_tile_inv_max_n)
+    if (n <= t.pf_tile_max_n) != (n <= t.pf_tile_inv_max_n):
+        return False
+    N = _tile(n)
+    return n > t.pf_tile_max_n or (N >= t.pf_tile_tr_min) == (N >= t.pf_tile_inv_tr_min)
 
 
 def unit_det(A):
@@ -593,15 +628,21 @@ def inv_cases(A, S):
     ]
 
 
-@pytest.mark.parametrize("n", [4, 6, 24, 96])
+@pytest.mark.parametrize("n", [2, 4, 6, 12, 24, 40, 96])
 @dtypes
 def test_return_inv_values(n, dtype):
     """return_inv=True appends the inverse (A^-1, or S^-1 of the skew-symmetrised input)
-    to the plain call's outputs, which stay the same: bit-for-bit past the polynomials.
-    The inverse is the one the gradients are formed from (the transposed slogdet
-    gradient, -2x the slogpf gradient), to round-off of the program's XLA ops. n = 4:
-    polynomials; 6: the pf polynomial, the generic LU; 24: the generic LU (on a GPU
-    cuSOLVER, det's "small" mode), the pf kernels; 96: the kernels."""
+    to the plain call's outputs. Value and inverse come from one factorisation, the
+    fastest for the pair: where that is the plain call's too (same_path) the values
+    are the plain call's bit-for-bit past the polynomials and the inverse is the one
+    the gradients are formed from (the transposed slogdet gradient, -2x the slogpf
+    gradient), to round-off of the program's XLA ops; elsewhere both agree as two
+    factorisations do. n = 2: polynomials; 4: the pf polynomial; 4, 6, 12, 24: the
+    single-tile kernels on a GPU (the generic LU / Parlett-Reid elsewhere) -- with
+    return_inv for every dtype, while the plain slogdet / det of the wide dtypes
+    run cuSOLVER's LU at 12 or 24, and the plain float32 / complex64 Pfaffian
+    holds its 16-row tile the other way round; 40: the blocked kernels (the generic
+    LU for the wide dtypes); 96: the blocked kernels."""
     gen = np.random.default_rng(31)
     A = unit_det(shifted((3, n, n), dtype, 3, gen))
     S = unit_det(skew(randn((3, n, n), dtype, gen)))
@@ -612,17 +653,23 @@ def test_return_inv_values(n, dtype):
         assert out[-1].shape == a.shape and out[-1].dtype == dtype
         assert relerr(np.asarray(out[-1]), ref) < rel_tol(dtype)
         for u, v in zip(out[:-1], jax.tree.leaves(plain(a))):
-            assert_same(u, v, dtype, n > 6)
-    close = tol(dtype, 1e-6, 1e-14)
+            if same_path(plain, n, dtype):
+                assert_same(u, v, dtype, n > 4)
+            else:
+                rt = rel_tol(dtype)
+                assert np.allclose(np.asarray(u), np.asarray(v), rtol=rt, atol=rt)
+    close = lambda f: (
+        tol(dtype, 1e-6, 1e-14) if same_path(f, n, dtype) else rel_tol(dtype)
+    )
     g = grad_real_sum(lambda a: slogdet(a)[1], x)
     inv = np.asarray(slogdet(x, return_inv=True)[2])
-    assert relerr(inv, np.swapaxes(g, -1, -2)) < close
+    assert relerr(inv, np.swapaxes(g, -1, -2)) < close(slogdet)
     g = grad_real_sum(lambda a: slogpf(a, skew_symmetrize=False)[1], y)
     inv = np.asarray(slogpf(y, skew_symmetrize=False, return_inv=True)[2])
-    assert relerr(inv, -2 * g) < close
+    assert relerr(inv, -2 * g) < close(slogpf)
 
 
-@pytest.mark.parametrize("n", [4, 6, 96])
+@pytest.mark.parametrize("n", [2, 4, 12, 96])
 @dtypes
 def test_return_inv_derivatives(n, dtype):
     """Under jax.jvp the primal is the forward bit-for-bit (past the polynomials), the
@@ -643,7 +690,7 @@ def test_return_inv_derivatives(n, dtype):
         dx = jnp.asarray(da)
         primal, tangent = jax.jvp(f, (a,), (dx,))
         for u, v in zip(f(a), primal):
-            assert_same(u, v, dtype, n > 6)
+            assert_same(u, v, dtype, n > 4)
         _, t_plain = jax.jvp(plain, (a,), (dx,))
         for u, v in zip(tangent[:-1], jax.tree.leaves(t_plain)):
             assert relerr(np.asarray(u), np.asarray(v)) < rt
@@ -666,13 +713,13 @@ def test_return_inv_derivatives(n, dtype):
         assert np.allclose(np.asarray(d2), ref, rtol=rt, atol=rt * np.abs(ref).max())
 
 
-@pytest.mark.parametrize("n", [4, 24, 96])
+@pytest.mark.parametrize("n", [4, 24, 40, 96])
 @dtypes
 def test_return_inv_singular_and_odd_n(n, dtype):
     """The inverse of an exactly singular member is zero on every path, with finite
     derivatives, and the other members' are unaffected; det / pf keep the plain call's
-    adjugate gradient there (pf: rank n-2 with one or two exact zero pivots, the
-    latter its lifted branch). Odd n: (0, -inf, 0) / (0, 0); batch dimensions are kept.
+    adjugate gradient there, to round-off where the two factorise differently (pf:
+    rank n-2 with one or two exact zero pivots, the latter its lifted branch). Odd n: (0, -inf, 0) / (0, 0); batch dimensions are kept.
     """
     gen = np.random.default_rng(33)
     A = unit_det(shifted((3, n, n), dtype, 3, gen))
@@ -696,7 +743,9 @@ def test_return_inv_singular_and_odd_n(n, dtype):
         if plain in (det, pf):
             g = grad_real_sum(lambda b: f(b)[0], a)
             g0 = grad_real_sum(plain, a)
-            assert np.all(np.isfinite(g)) and relerr(g, g0) < tol(dtype, 1e-6, 1e-14)
+            same = same_path(plain, n, dtype)
+            close = tol(dtype, 1e-6, 1e-14) if same else rel_tol(dtype)
+            assert np.all(np.isfinite(g)) and relerr(g, g0) < close
     s, l, inv = slogpf(jnp.zeros((2, 3, 7, 7), dtype), return_inv=True)
     assert s.shape == l.shape == (2, 3) and inv.shape == (2, 3, 7, 7)
     assert np.all(np.isneginf(np.asarray(l))) and np.all(np.asarray(inv) == 0)
@@ -706,11 +755,191 @@ def test_return_inv_singular_and_odd_n(n, dtype):
     assert s.shape == l.shape == (2, 3) and inv.shape == (2, 3, n, n)
 
 
+# ------------------------------------------------------------ higher derivatives
+@pytest.mark.parametrize("n", [2, 4, 8, 40])
+@dtypes
+def test_second_derivatives(n, dtype):
+    """Every function can be differentiated twice on every path: no jvp rule runs a
+    kernel (a Pallas kernel has no JVP: "JVP with aliasing not supported"), each takes
+    the inverse or the adjugate from a custom_jvp function whose own rule is written
+    in its outputs. Second directional derivatives against the closed forms in 64-bit,
+    with X = A^-1 dA, t1 = tr X, t2 = tr X^2 and c = 1 (det) or 1/2 (pf):
+    logabs -c Re t2; the complex sign (-i c Im t2 - (c Im t1)^2) sign; det and pf
+    value ((c t1)^2 - c t2); the inverse 2 X X A^-1. n = 2: polynomials (the slog
+    rules there too go through their inverse: jax up to 0.7 has no derivative of a
+    complex sign); 4: the pf polynomial; 4, 8: the single-tile kernels on a GPU; 40:
+    the blocked kernels, and on a GPU cuSOLVER for slogdet / det of the wide dtypes."""
+    gen = np.random.default_rng(51)
+    rt = 10 * rel_tol(dtype)
+    A = unit_det(shifted((3, n, n), dtype, 3, gen))
+    S = unit_det(skew(randn((3, n, n), dtype, gen)))
+    dA, dS = randn(A.shape, dtype, gen), skew(randn(A.shape, dtype, gen))
+
+    def second(f, a, da):
+        first = lambda b: jax.jvp(f, (b,), (da,))[1]
+        return [np.asarray(t) for t in jax.tree.leaves(jax.jvp(first, (a,), (da,))[1])]
+
+    def close(x, ref):
+        ref = np.asarray(ref)
+        return np.max(np.abs(x - ref)) < rt * max(np.abs(ref).max(), 1.0)
+
+    cases = zip(inv_cases(A, S), (dA, dA, dS, dS), (1.0, 1.0, 0.5, 0.5))
+    for (f, plain, a), da, c in cases:
+        M = ref64(a)
+        inv = np.linalg.inv(M)
+        X = inv @ ref64(da)
+        t1, t2 = np.einsum("bii->b", X), np.einsum("bij,bji->b", X, X)
+        if plain in (slogdet, slogpf):
+            sign = np.asarray(plain(jnp.asarray(a))[0])
+            refs = [(-1j * c * t2.imag - (c * t1.imag) ** 2) * sign, -c * t2.real]
+            if not is_complex(dtype):
+                refs[0] = np.zeros(len(a))
+        else:
+            val = np.linalg.det(M) if plain is det else [pf64(m) for m in M]
+            refs = [np.asarray(val) * ((c * t1) ** 2 - c * t2)]
+        x, dx = jnp.asarray(a), jnp.asarray(da)
+        for got, ref in zip(second(plain, x, dx), refs):
+            assert close(got, ref)
+        *values, d2inv = second(f, x, dx)
+        for got, ref in zip(values, refs):
+            assert close(got, ref)
+        assert close(d2inv, 2 * X @ X @ inv)
+
+
+# ------------------------------------------------------------ small n
+@pytest.mark.parametrize("n", [5, 16, 18, 32])
+@dtypes
+def test_single_tile_sizes(n, dtype):
+    """Up to n = 32 a CUDA GPU holds each matrix in one register tile of 8, 16 or 32
+    rows (other devices: the generic path, which the same checks cover; slogdet / det
+    of the wide dtypes leave the tile for cuSOLVER's LU above 16 or 8 rows): 5 (pf: 6)
+    rows of an 8-row tile, a full 16-row one, 18 of 32 and a full 32-row tile. Value
+    and inverse, the adjugate gradients of det / pf, and a singular member each (a
+    zero column; a zero row and column), whose det / pf gradient is exact."""
+    gen = np.random.default_rng(52)
+    rt = rel_tol(dtype)
+    m = n + n % 2
+    A = unit_det(shifted((3, n, n), dtype, 3, gen))
+    S = unit_det(skew(randn((3, m, m), dtype, gen)))
+    x, y = jnp.asarray(A), jnp.asarray(S)
+    s, l, inv = map(np.asarray, slogdet(x, return_inv=True))
+    s64, l64 = np.linalg.slogdet(ref64(A))
+    assert_sign(s, s64, dtype, log_tol(dtype))
+    assert np.max(np.abs(l - l64)) < log_tol(dtype)
+    assert relerr(inv, np.linalg.inv(ref64(A))) < rt
+    s, l, inv = map(np.asarray, slogpf(y, return_inv=True))
+    ref = [pf_ref64(S[i]) for i in range(3)]
+    assert_sign(s, [r[0] for r in ref], dtype, log_tol(dtype))
+    assert np.max(np.abs(l - [r[1] for r in ref])) < log_tol(dtype)
+    assert relerr(inv, np.linalg.inv(ref64(S))) < rt
+    A[0, :, n // 2] = 0.0
+    S[0, m // 2, :] = 0.0
+    S[0, :, m // 2] = 0.0
+    g = grad_real_sum(det, jnp.asarray(A))
+    ref = np.stack([np.linalg.det(a) * np.linalg.inv(a).T for a in ref64(A[1:])])
+    assert relerr(g[1:], ref) < rt
+    if n <= 18:  # cofactors of the singular member
+        ref0 = adjT64(ref64(A[0]))
+        assert np.max(np.abs(g[0] - ref0)) < rt * np.abs(ref0).max()
+    g = grad_real_sum(lambda a: pf(a, skew_symmetrize=False), jnp.asarray(S))
+    ref = np.stack([0.5 * pf64(z) * np.linalg.inv(z).T for z in ref64(S[1:])])
+    assert relerr(g[1:], ref) < rt
+    if n <= 18:
+        ref0 = pf_gradT64(ref64(S[0]))
+        assert np.max(np.abs(g[0] - ref0)) < rt * np.abs(ref0).max()
+
+
+def test_small_n_is_one_kernel(monkeypatch):
+    """Up to n = 32 a call launches one kernel: the forward, return_inv=True and a
+    gradient alike (the blocked kernels need 4 to 10 for one block, pad every pf input
+    to 32 rows, and slogdet / det ran cuSOLVER's LU plus triangular solves there).
+    return_inv=True has the tile's range to itself: value with inverse is one kernel
+    up to 32 rows for every dtype, also where the plain slogdet / det of the wide
+    dtypes leave the tile for cuSOLVER's LU (the faster way to the value alone).
+    Counted in the traced program, with the device faked as a GPU."""
+    from fermix import _common, api
+
+    monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
+    count = lambda f, x: str(jax.make_jaxpr(f)(x)).count("pallas_call")
+    for dtype, kind in ((np.float32, "f32"), (np.complex64, "c64")):
+        t = _common.TUNES[_common._arch()][kind]
+        for n in (6, 16, 32):
+            x = jnp.asarray(randn((2, n, n), dtype))
+            lu = (t.lu_tile_max_n, t.lu_tile_inv_max_n)
+            pfl = (t.pf_tile_max_n, t.pf_tile_inv_max_n)
+            for f, (plain_max, inv_max) in zip(FUNCS, (lu, lu, pfl, pfl)):
+                loss = lambda a: jnp.real(jax.tree.leaves(f(a))[-1]).sum()
+                assert inv_max == 32
+                assert count(lambda a: f(a, return_inv=True), x) == 1
+                if n <= plain_max:
+                    assert count(f, x) == 1
+                    assert count(jax.grad(loss), x) == 1
+                else:  # the plain forward is cuSOLVER's LU: no kernel
+                    assert count(f, x) == 0
+
+
+@dtypes
+def test_small_n_is_accurate_when_ill_conditioned(dtype):
+    """det at n = 3, 4 and pf at n = 6 on matrices of condition 1e5 (singular values
+    log-uniform down to 1e-5): value and inverse come from a pivoted factorisation
+    and keep its accuracy. They used to be explicit polynomials, whose round-off is
+    relative to the sum of their terms: 15 to 100 times these errors in the median,
+    for every dtype in units of its precision, and above 1 at the 99th percentile in
+    float32."""
+    gen = np.random.default_rng(61)
+    B, cond = 200, 1e5
+    wide = np.complex128 if is_complex(dtype) else np.float64
+    limit = tol(dtype, 2e-3, 5e-12)
+
+    def orth(n):
+        return np.linalg.qr(randn((B, n, n), wide, gen))[0]
+
+    def spectrum(k):
+        sv = np.exp(-np.log(cond) * gen.random((B, k)))
+        sv[:, 0], sv[:, -1] = 1.0, 1.0 / cond
+        return sv
+
+    def errors(val, inv, M):
+        ref, ref_inv = np.linalg.det(M), np.linalg.inv(M)
+        e_val = np.abs(val - ref) / np.abs(ref)
+        scale = np.abs(ref_inv).max(axis=(1, 2))
+        return np.median(e_val), np.median(
+            np.abs(inv - ref_inv).max(axis=(1, 2)) / scale
+        )
+
+    for n in (3, 4):
+        U, V = orth(n), orth(n)
+        A = (U * spectrum(n)[:, None, :]) @ np.swapaxes(V.conj(), -1, -2)
+        A = A.astype(dtype)
+        d, inv = map(np.asarray, det(jnp.asarray(A), return_inv=True))
+        assert max(errors(d, inv, ref64(A))) < limit
+    n = 6
+    Q = orth(n)
+    D = np.zeros((B, n, n))
+    sv = spectrum(n // 2)
+    D[:, 0::2, 1::2] = sv[:, :, None] * np.eye(n // 2)
+    D = D - np.swapaxes(D, -1, -2)
+    S = (Q @ D @ np.swapaxes(Q, -1, -2)).astype(dtype)
+    S = 0.5 * skew(S)
+    p, inv = map(np.asarray, pf(jnp.asarray(S), skew_symmetrize=False, return_inv=True))
+    M = ref64(S)
+    # pf^2 = det: compare with the 64-bit Pfaffian itself
+    ref = np.array([pf64(z) for z in M])
+    e_val = np.median(np.abs(p - ref) / np.abs(ref))
+    ref_inv = np.linalg.inv(M)
+    scale = np.abs(ref_inv).max(axis=(1, 2))
+    e_inv = np.median(np.abs(inv - ref_inv).max(axis=(1, 2)) / scale)
+    assert max(e_val, e_inv) < limit
+
+
 # ------------------------------------------------------------ generic fallback (CPU)
 @dtypes
 def test_cpu_fallback_warns_and_matches(dtype):
+    """Off a GPU the generic path runs, with a FermixFallbackWarning above n = 32 (the
+    size up to which the generic path is the implementation to use there, see
+    test_small_n_does_not_warn)."""
     cpu = jax.devices("cpu")[0]
-    n = 12
+    n = 34
     rt = rel_tol(dtype)
     A = shifted((4, n, n), dtype, 2)
     A[0, :, 3] = 0.0  # exact zero pivot
@@ -807,9 +1036,34 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
     assert relerr(gd[0], ref[0]) < rel_tol(dtype)
 
 
-# ------------------------------------------------------------ vmap
 @dtypes
-def test_vmap_matches_batched(dtype):
+def test_small_n_does_not_warn(dtype):
+    """Up to n = 32 the generic path off a GPU is silent, forward and gradient, with
+    the same results: callers with small matrices (the k x k matrix of a low-rank
+    update) are not warned at every trace."""
+    cpu = jax.devices("cpu")[0]
+    gen = np.random.default_rng(41)
+    for n in (2, 6, 32):
+        A = jax.device_put(jnp.asarray(shifted((2, n, n), dtype, 2, gen)), cpu)
+        with warnings.catch_warnings(), jax.default_device(cpu):
+            warnings.simplefilter("error", FermixFallbackWarning)
+            s, l, inv = slogdet(A, return_inv=True)
+            p, sinv = pf(A, return_inv=True)
+            grad_real_sum(det, A)
+            grad_real_sum(lambda a: slogpf(a)[1], A)
+        A64 = ref64(np.asarray(A))
+        assert relerr(np.asarray(inv), np.linalg.inv(A64)) < rel_tol(dtype)
+        S64 = 0.5 * skew(A64)
+        assert relerr(np.asarray(sinv), np.linalg.inv(S64)) < rel_tol(dtype)
+    big = jax.device_put(jnp.asarray(shifted((2, 33, 33), dtype, 2, gen)), cpu)
+    with pytest.warns(FermixFallbackWarning):
+        slogdet(big)
+
+
+# ------------------------------------------------------------ vmap
+@pytest.mark.parametrize("n", [12, 36])
+@dtypes
+def test_vmap_matches_batched(n, dtype):
     """Frameworks vmap a per-sample function, so inside the vmap every fermix call has
     B = 1 and JAX rebuilds the batch (a leading grid axis for the kernels). The vmapped
     forward must equal the batched one bit-for-bit and the gradient and the inverse of
@@ -820,9 +1074,12 @@ def test_vmap_matches_batched(dtype):
     branches are lax.conds on a batch-level predicate. That predicate goes through
     _common.batch_any so it stays unbatched under vmap; otherwise the cond becomes a
     select that evaluates both branches on every call (det gradient 2.5x slower at
-    n = 8 on an H200). The jaxpr check counts the conds that survive vmap."""
-    n = 12
+    n = 8 on an H200). The jaxpr check counts the conds that survive vmap. n = 12: on
+    a GPU the single-tile kernels, which decide per matrix inside the kernel (no cond
+    at all); n = 36: the blocked kernels and the generic LU. The round-off of the
+    generic path's solves grows with n (jax 0.7.1 on x86: 1.3e-14 at n = 36)."""
     gen = np.random.default_rng(5)
+    close = tol(dtype, 1e-6, 1e-14) * max(1.0, n / 12)
     A = shifted((4, n, n), dtype, 2, gen)
     A[0, :, 3] = 0.0  # exact zero pivot: det's singular branch
     S = skew(randn((4, n, n), dtype, gen))
@@ -853,12 +1110,12 @@ def test_vmap_matches_batched(dtype):
             if b.ndim == 1:  # sign, logabs, det, pf
                 assert np.array_equal(b, v)
             else:  # the inverse: GEMMs, like the gradient
-                assert np.all(np.isfinite(b)) and relerr(v, b) < tol(dtype, 1e-6, 1e-14)
+                assert np.all(np.isfinite(b)) and relerr(v, b) < close
         g = jax.grad(lambda a: jnp.sum(s(f(a))))
         vg = jax.vmap(jax.grad(lambda a: s(f(a))))
         gb = np.asarray(g(x))
         assert np.all(np.isfinite(gb))
-        assert relerr(np.asarray(vg(x)), gb) < tol(dtype, 1e-6, 1e-14)
+        assert relerr(np.asarray(vg(x)), gb) < close
         n_cond = lambda fn: str(jax.make_jaxpr(fn)(x)).count(" cond[")
         assert n_cond(vg) == n_cond(g)
 

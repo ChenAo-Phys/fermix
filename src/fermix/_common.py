@@ -141,12 +141,43 @@ class Tune:
     # warps of the packed-LU diagonal kernel (register-resident 16x16 block
     # substitution; 1 warp holds the float32 tiles, wider values need more warps)
     diag_warps: int = 1
+    # single-tile kernels (_tile: one program per matrix, the whole matrix in one
+    # register tile of 8, 16 or 32 rows, value and inverse / adjugate from one
+    # kernel) for n up to these, at most 32 (0: never). The limits are where the
+    # *forward* of the call stops beating what it replaces (cuSOLVER's batched
+    # getrf with its triangular solves; the blocked Parlett-Reid kernels on a
+    # 32-row padding), see CLAUDE.local.md: lu / pf_tile_max_n for a plain call,
+    # whose forward is the value (its gradient follows, to reproduce the value);
+    # lu / pf_tile_inv_max_n for return_inv=True, whose forward is the value *and*
+    # the inverse.
+    lu_tile_max_n: int = 32
+    pf_tile_max_n: int = 32
+    lu_tile_inv_max_n: int = 32
+    pf_tile_inv_max_n: int = 32
+    # their warps on the 32-row tile (the smaller tiles run on one warp; two warps
+    # on a 16-row complex128 tile are 1.3-1.4x slower): the elimination (value-only
+    # and Gauss-Jordan alike), the Parlett-Reid value, and the Parlett-Reid with its
+    # inverse (three tiles in registers)
+    lu_tile_warps: int = 1
+    pf_tile_warps: int = 1
+    pf_tile_inv_warps: int = 1
+    # the Parlett-Reid kernels hold their tiles transposed from this tile size on
+    # (_tile._pf_tile_kernel: its reductions then run inside the threads). With
+    # float32 components that pays on the 32-row tile only for the value (H200: the
+    # inverse 2x, the value 1.1-1.2x; on 16 rows the value is 0.87-0.95x), with
+    # float64 ones from 16 rows (inverse 1.5-1.6x, value 1.05-1.1x); 8 rows never
+    # (0.9-1.0x). pf_tile_tr_min: the plain call (the value-only kernel and the
+    # kernels of its gradient, which must make its pivots); pf_tile_inv_tr_min:
+    # return_inv=True, where the inverse decides (float32 parts on 16 rows:
+    # 1.13-1.15x).
+    pf_tile_tr_min: int = 32
+    pf_tile_inv_tr_min: int = 16
     # slogdet uses the generic LU path (cuSOLVER's batched getrf, the call
     # jnp.linalg.slogdet makes, plus XLA triangular solves for the gradient) for
-    # n <= this: a single 32-block costs the kernels 5 launches (~0.17 ms at
-    # B = 4096 on an H200 whatever n), which cuSOLVER beats up to n = 32; from two
-    # blocks on the kernels win. The forward and the gradient share the choice. det
-    # has its own limit, det_generic_max_n below.
+    # lu_tile_max_n < n <= this: a single 32-block costs the blocked kernels 5
+    # launches (~0.17 ms at B = 4096 on an H200 whatever n), which cuSOLVER beats;
+    # from two blocks on the kernels win. The forward and the gradient share the
+    # choice. det has its own limit, det_generic_max_n below.
     lu_generic_max_n: int = 32
     # det uses the generic LU the same way for n <= this ("small" mode in _diff): the
     # forward and the regular gradient come from cuSOLVER's batched LU, and only a batch
@@ -225,6 +256,18 @@ def _derive(base, regs, **over):
         pf_perm_tile=base.pf_perm_tile // (regs // 2),
         pf_perm_tn=base.pf_perm_tn // (regs // 2),
         diag_warps=regs,
+        # single tiles: the wide kinds' 32-row elimination loses to cuSOLVER's
+        # batched getrf for the value alone (1.3-2.5x slower on both architectures),
+        # so a plain call stops at the 16-row tile, and complex128 at the 8-row one
+        # (on 16 rows 1.03-1.18x cuSOLVER's time on an H200, 1.1-1.2x on an A100).
+        # Value *with* inverse is the tile's up to 32 rows for every kind (0.3-0.5x
+        # of getrf + two triangular solves up to 16 rows, 0.5-1.0x on 32), so
+        # lu_tile_inv_max_n stays at the default. Two warps hold their 32-row
+        # elimination tile and complex128's Parlett-Reid tiles with the inverse
+        # (the Parlett-Reid value is fastest on one warp for every kind)
+        lu_tile_max_n=16 if regs < 4 else 8,
+        lu_tile_warps=2,
+        pf_tile_inv_warps=2 if regs >= 4 else 1,
     )
     return dataclasses.replace(t, **over)
 
@@ -261,6 +304,7 @@ KIND_OVERRIDES = {
         pf_tm=32,
         pf_tn=32,
         diag_warps=1,
+        pf_tile_tr_min=16,
     ),
     # the complex kinds take the 128-block only above n = 6144: with two K = 64 complex
     # dots per trailing-GEMM tile c64 slogdet at n = 3072 / 4096 read 234 / 280 ms vs
@@ -276,6 +320,8 @@ KIND_OVERRIDES = {
         panel_rows_2w=256,
         panel_rows_4w=512,
         diag_warps=1,
+        # one warp is 1.1-1.3x on its 32-row elimination tile (value with inverse)
+        lu_tile_warps=1,
     ),
     "c128": dict(
         lu_generic_above_n=3072,
@@ -294,6 +340,7 @@ KIND_OVERRIDES = {
         inv_tile=32,
         inv_tk=16,
         diag_warps=1,
+        pf_tile_tr_min=16,
     ),
 }
 
