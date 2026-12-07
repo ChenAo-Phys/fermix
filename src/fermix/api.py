@@ -12,11 +12,20 @@ import numpy as np
 from jax.core import Tracer
 from jaxlib.version import __version__ as _jaxlib_version
 from ._common import _tune
-from ._diff import _det_diff, _pf_diff, _slogdet_diff, _slogpf_diff
+from ._diff import (
+    _det_diff,
+    _det_inv_diff,
+    _pf_diff,
+    _pf_inv_diff,
+    _slogdet_diff,
+    _slogdet_inv_diff,
+    _slogpf_diff,
+    _slogpf_inv_diff,
+)
 from ._field import KINDS, Field
 
-_DET_STATIC = ("prec", "unroll_steps", "block", "fast")
-_PF_STATIC = ("prec", "skew_symmetrize", "upd_warps", "fast")
+_DET_STATIC = ("prec", "unroll_steps", "block", "fast", "return_inv")
+_PF_STATIC = ("prec", "skew_symmetrize", "upd_warps", "fast", "return_inv")
 
 
 def _version_tuple(v):
@@ -158,53 +167,68 @@ def _flat(a):
     return a.reshape((int(np.prod(batch)), n, n)), batch, n
 
 
+def _unflat(out, batch):
+    """The outputs of a core on (B, n, n) with the batch dimensions restored: each a
+    (B,) value or a (B, n, n) inverse."""
+    if not isinstance(out, tuple):
+        return out.reshape(batch)
+    return tuple(x.reshape(batch + x.shape[1:]) for x in out)
+
+
 def _real(a):
     return jnp.finfo(a.dtype).dtype
 
 
 @functools.partial(jax.jit, static_argnames=_DET_STATIC)
-def _slogdet(a, prec, unroll_steps, block, fast):
+def _slogdet(a, prec, unroll_steps, block, fast, return_inv):
     A, batch, n = _flat(a)
     prec = Field(a.dtype).check_prec(prec)
-    sign, logabs = _slogdet_diff(n, a.dtype, prec, unroll_steps, block, fast)(A)
-    return sign.reshape(batch), logabs.reshape(batch)
+    diff = _slogdet_inv_diff if return_inv else _slogdet_diff
+    return _unflat(diff(n, a.dtype, prec, unroll_steps, block, fast)(A), batch)
 
 
 @functools.partial(jax.jit, static_argnames=_PF_STATIC)
-def _slogpf(a, prec, skew_symmetrize, upd_warps, fast):
+def _slogpf(a, prec, skew_symmetrize, upd_warps, fast, return_inv):
     A, batch, n = _flat(a)
     prec = Field(a.dtype).check_prec(prec)
     if n % 2 == 1:
-        return jnp.zeros(batch, a.dtype), jnp.full(batch, -jnp.inf, _real(a))
+        out = jnp.zeros(batch, a.dtype), jnp.full(batch, -jnp.inf, _real(a))
+        return out + (jnp.zeros(a.shape, a.dtype),) if return_inv else out
     if skew_symmetrize:
         A = (A - jnp.swapaxes(A, -1, -2)) * 0.5
-    sign, logabs = _slogpf_diff(n, a.dtype, prec, upd_warps, fast)(A)
-    return sign.reshape(batch), logabs.reshape(batch)
+    diff = _slogpf_inv_diff if return_inv else _slogpf_diff
+    return _unflat(diff(n, a.dtype, prec, upd_warps, fast)(A), batch)
 
 
 @functools.partial(jax.jit, static_argnames=_DET_STATIC)
-def _det(a, prec, unroll_steps, block, fast):
+def _det(a, prec, unroll_steps, block, fast, return_inv):
     A, batch, n = _flat(a)
     prec = Field(a.dtype).check_prec(prec)
-    return _det_diff(n, a.dtype, prec, unroll_steps, block, fast)(A).reshape(batch)
+    diff = _det_inv_diff if return_inv else _det_diff
+    return _unflat(diff(n, a.dtype, prec, unroll_steps, block, fast)(A), batch)
 
 
 @functools.partial(jax.jit, static_argnames=_PF_STATIC)
-def _pf(a, prec, skew_symmetrize, upd_warps, fast):
+def _pf(a, prec, skew_symmetrize, upd_warps, fast, return_inv):
     A, batch, n = _flat(a)
     prec = Field(a.dtype).check_prec(prec)
     if n % 2 == 1:
-        return jnp.zeros(batch, a.dtype)
+        p = jnp.zeros(batch, a.dtype)
+        return (p, jnp.zeros(a.shape, a.dtype)) if return_inv else p
     if skew_symmetrize:
         A = (A - jnp.swapaxes(A, -1, -2)) * 0.5
-    return _pf_diff(n, a.dtype, prec, upd_warps, fast)(A).reshape(batch)
+    diff = _pf_inv_diff if return_inv else _pf_diff
+    return _unflat(diff(n, a.dtype, prec, upd_warps, fast)(A), batch)
 
 
-def slogdet(a, *, prec=None, unroll_steps=None, block=None):
+def slogdet(a, *, prec=None, unroll_steps=None, block=None, return_inv=False):
     """Sign and log|det| of a batch of matrices ``a`` of shape (..., n, n). Returns
     (sign, logabsdet): sign has the dtype of ``a`` (exactly +-1 / 0 for real dtypes, a
     unit complex number for complex ones), logabsdet the corresponding real dtype --
-    the conventions of ``jnp.linalg.slogdet``.
+    the conventions of ``jnp.linalg.slogdet``. return_inv=True returns
+    (sign, logabsdet, inv) with inv = A^-1 of shape (..., n, n), formed from the LU
+    the gradient uses (so it costs about what a gradient does) and zero for an
+    exactly singular matrix.
 
     float32, float64, complex64 and complex128 on a CUDA GPU run the Pallas kernels
     (for n <= 32, where a single-block factorisation is launch-bound, and for the
@@ -225,16 +249,20 @@ def slogdet(a, *, prec=None, unroll_steps=None, block=None):
     Differentiable: d logabsdet = Re tr(A^-1 dA); d sign = 0 for real dtypes and
     i Im(tr(A^-1 dA)) sign for complex ones. Exactly singular matrices (a zero pivot)
     get a zero gradient instead of inf/NaN; near-singular ones get the exact (large)
-    gradient.
+    gradient. With return_inv, d inv = -A^-1 dA A^-1, and all three outputs can be
+    differentiated again (second derivatives).
     """
     a = _prep(a)
-    return _slogdet(a, prec, unroll_steps, _check_block(block), _lu_kernels(a))
+    block, return_inv = _check_block(block), bool(return_inv)
+    return _slogdet(a, prec, unroll_steps, block, _lu_kernels(a), return_inv)
 
 
-def slogpf(a, *, prec=None, skew_symmetrize=True, upd_warps=None):
+def slogpf(a, *, prec=None, skew_symmetrize=True, upd_warps=None, return_inv=False):
     """Sign and log|pf| of a batch of skew-symmetric matrices (S^T = -S, also for complex
     dtypes; even n; odd n gives (0, -inf)). Dtypes, devices and ``prec`` as in
-    :func:`slogdet`.
+    :func:`slogdet`. return_inv=True returns (sign, logabspf, inv) with inv = S^-1
+    (skew-symmetric, shape (..., n, n)) formed from the forward's own Parlett-Reid
+    factors and zero for an exactly singular S (always for odd n).
 
     The input is skew-symmetrised as (a - a^T)/2 unless ``skew_symmetrize=False`` (then
     it must be exactly skew-symmetric). n <= 6 uses the explicit polynomial. upd_warps:
@@ -244,16 +272,20 @@ def slogpf(a, *, prec=None, skew_symmetrize=True, upd_warps=None):
     (gradient w.r.t. ``a`` is S^-T / 2, skew-symmetric); d sign = 0 (real) or
     i Im(tr(S^-1 dS) / 2) sign (complex). S^-1 is formed from the forward's own
     Parlett-Reid factors (no second factorisation). Exactly singular matrices get a
-    zero gradient instead of inf/NaN.
+    zero gradient instead of inf/NaN. With return_inv, d inv = -S^-1 dS S^-1 (dS
+    taken skew-symmetric), and all three outputs can be differentiated again.
     """
     a = _prep(a)
-    return _slogpf(a, prec, skew_symmetrize, upd_warps, _use_kernels(a))
+    return_inv = bool(return_inv)
+    fast = _use_kernels(a)
+    return _slogpf(a, prec, skew_symmetrize, upd_warps, fast, return_inv)
 
 
-def det(a, *, prec=None, unroll_steps=None, block=None):
+def det(a, *, prec=None, unroll_steps=None, block=None, return_inv=False):
     """Determinant of a batch of matrices (same dtypes, options and fallback as
     :func:`slogdet`). Overflows the 32-bit dtypes for large, badly scaled matrices --
-    prefer slogdet then.
+    prefer slogdet then. return_inv=True returns (det, inv), inv = A^-1 as in
+    :func:`slogdet` (zero for an exactly singular matrix).
 
     Differentiable with d det = tr(adj(A) dA): the adjugate is formed from one LU
     (det from the same pivots as A^-1, so a round-off-level pivot cancels exactly and
@@ -264,25 +296,32 @@ def det(a, *, prec=None, unroll_steps=None, block=None):
     provide: where slogdet takes the generic cuSOLVER path (small and very large n,
     see there) det uses it for the forward and the regular gradient too, but reruns
     the gradient through the kernels for a batch containing an exact zero pivot
-    (through a slow LU in jax.numpy for float64 / complex128 with jax < 0.9.2).
+    (through a slow LU in jax.numpy for float64 / complex128 with jax < 0.9.2). With
+    return_inv, d inv = -A^-1 dA A^-1 (det keeps its adjugate derivative).
     """
     a = _prep(a)
-    return _det(a, prec, unroll_steps, _check_block(block), _det_mode(a))
+    block, return_inv = _check_block(block), bool(return_inv)
+    return _det(a, prec, unroll_steps, block, _det_mode(a), return_inv)
 
 
-def pf(a, *, prec=None, skew_symmetrize=True, upd_warps=None):
+def pf(a, *, prec=None, skew_symmetrize=True, upd_warps=None, return_inv=False):
     """Pfaffian of a batch of skew-symmetric matrices (same options and fallback as
-    :func:`slogpf`; odd n gives 0).
+    :func:`slogpf`; odd n gives 0). return_inv=True returns (pf, inv), inv = S^-1 as
+    in :func:`slogpf` (zero for an exactly singular S).
 
     Differentiable with d pf = sum(G dS), G = pf S^-T / 2 (the Pfaffian adjugate) formed
     from the forward's own Parlett-Reid factors with the smallest pivot isolated, so it
     is accurate to working precision for numerically singular S and finite for exactly
     singular S: rank n-2 gives the rank-2 adjugate, rank <= n-4 gives 0. Like pf itself
     the adjugate overflows the 32-bit dtypes for large, badly scaled matrices -- use
-    :func:`slogpf` (whose gradient is S^-T / 2) there.
+    :func:`slogpf` (whose gradient is S^-T / 2) there. With return_inv,
+    d inv = -S^-1 dS S^-1 (pf keeps its adjugate derivative; one Parlett-Reid run
+    serves both).
     """
     a = _prep(a)
-    return _pf(a, prec, skew_symmetrize, upd_warps, _use_kernels(a))
+    return_inv = bool(return_inv)
+    fast = _use_kernels(a)
+    return _pf(a, prec, skew_symmetrize, upd_warps, fast, return_inv)
 
 
 __all__ = ["slogdet", "slogpf", "det", "pf", "FermixFallbackWarning"]

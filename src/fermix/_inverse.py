@@ -530,10 +530,10 @@ def _permT(Z, g0, bad, n, fld):
     return _pcall(kern, ins, outs, (B, N // tm, N // tm), num_warps=4)[0]
 
 
-# ------------------------------------------ layout of a row-strip permutation gather
+# ------------------------------- Z P (the inverse itself), a row-strip gather
 def _gather_layout(g0, N, t):
-    """(q, tm, tn) of a row-strip permutation gather
-    (_pfinv._adj_perm): q = g0^-1 (the final position of each original row) padded
+    """(q, tm, tn) of a row-strip permutation gather (this one and
+    _pfinv._adj_perm): q = g0^-1 (the final position of each original row) padded
     with zeros to a whole number of passes, tn columns per pass (the widest the
     table's pf_perm_* allow on this matrix) and tm rows per program (a power of 2 up
     to 32, which divides N)."""
@@ -547,14 +547,52 @@ def _gather_layout(g0, N, t):
     return q, tm, tn
 
 
-def _lu_parts(A, n, fld, prec, unroll_steps, block, zero_singular=True):
+def _perm_kernel(z_ref, q_ref, bad_ref, out_ref, *, n, tm, tn):
+    """out[i, j] = Z[i, q[j]] for i, j < n, i.e. out = Z P with P[c, g0[c]] = 1 and
+    q = g0^-1, restricted to the leading n x n block; all zeros for matrices flagged
+    bad. A gather like _pfinv._adj_perm_kernel: one program writes tm whole rows, tn
+    columns per pass of its loop, so the stores are contiguous and the tm source
+    rows, read whole over the loop, stay cached (a scatter of the columns,
+    out[i, g0[c]] = Z[i, c], would write one element per memory sector)."""
+    i0 = pl.program_id(1) * tm
+    rows = i0 + lax.broadcasted_iota(jnp.int32, (tm,), 0)
+    cj = lax.broadcasted_iota(jnp.int32, (tn,), 0)
+    rvalid = rows < n
+    bad = bad_ref[0] != 0
+
+    def strip(t, carry):
+        cols = t * tn + cj
+        qc = q_ref[pl.ds(t * tn, tn)]
+        tile = ld(z_ref, (rows[:, None], qc[None, :]))
+        mask = rvalid[:, None] & (cols < n)[None, :]
+        mst(out_ref, (rows[:, None], cols[None, :]), where(bad, 0.0, tile), mask=mask)
+        return carry
+
+    lax.fori_loop(0, -(-n // tn), strip, 0)
+
+
+def _perm(Z, g0, bad, n, fld):
+    """Z P restricted to the leading n x n block (the layout _permT transposes)."""
+    B, N, _ = Z[0].shape
+    t = _tune(fld.kind)
+    q, tm, tn = _gather_layout(g0, N, t)
+    kern = functools.partial(_perm_kernel, n=n, tm=tm, tn=tn)
+    ins = [(Z, _full(N)), (q, _vec(q.shape[1])), (bad, _vec(1))]
+    out_spec = pl.BlockSpec((None, n, n), lambda *idx: (idx[0], 0, 0))
+    outs = [(fld.structs((B, n, n)), out_spec)]
+    grid = (B, -(-n // tm))
+    return _pcall(kern, ins, outs, grid, num_warps=t.pf_perm_warps)[0]
+
+
+def _lu_parts(A, n, fld, prec, unroll_steps, block, zero_singular=True, transpose=True):
     """One run of the LU kernels on a (B, n, n) batch given as parts: (sign, logabs,
     invT, LU, g0, zero).
 
-    invT (a jnp array of the field) is A^-T restricted to the leading n x n block,
-    formed with zero pivots replaced by 1 in U ("U-tilde"), so it is finite for
-    singular A; overflowing inverses are zeroed and, with zero_singular=True, so are
-    those of matrices with a zero pivot. LU (parts) is the packed factorisation
+    invT (a jnp array of the field) is A^-T restricted to the leading n x n block
+    (transpose=False: A^-1 itself, gathered by _perm instead of transposed by
+    _permT), formed with zero pivots replaced by 1 in U ("U-tilde"), so it is finite
+    for singular A; overflowing inverses are zeroed and, with zero_singular=True, so
+    are those of matrices with a zero pivot. LU (parts) is the packed factorisation
     (B, N, N) in final pivoted row order (P A = L U, (P A)[c] = A[g0[c]]), zero (B, N)
     the zero-pivot mask. A^-1 = U^-1 L^-1 P is formed as Z = U^-1 (L^-1) by block
     recursion on sub-block GEMM kernels (3xTF32 / ieee per ``prec``; 32x32 leaf
@@ -575,5 +613,6 @@ def _lu_parts(A, n, fld, prec, unroll_steps, block, zero_singular=True):
     if zero_singular:
         bad = bad | jnp.any(zero, axis=1)
     bad_i32 = bad.astype(jnp.int32)[:, None]
-    invT = fld.join(_permT(Z, g0, bad_i32, n, fld))  # P^T Z^T, leading n x n
+    permute = _permT if transpose else _perm  # P^T Z^T or Z P, leading n x n
+    invT = fld.join(permute(Z, g0, bad_i32, n, fld))
     return sign, logabs, invT, LU, g0, zero

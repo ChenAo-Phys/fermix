@@ -3,6 +3,7 @@ complex64, complex128). On a CUDA GPU they exercise the Pallas/Triton kernels; o
 other backend the very same tests cover the generic XLA fallback (which fermix selects
 automatically, with a FermixFallbackWarning)."""
 
+import functools
 import math
 import warnings
 import numpy as np
@@ -14,6 +15,7 @@ import jax.numpy as jnp
 
 from fermix import FermixFallbackWarning, det, pf, slogdet, slogpf
 
+FUNCS = [slogdet, det, slogpf, pf]
 DTYPES = [np.float32, np.float64, np.complex64, np.complex128]
 IDS = ["f32", "f64", "c64", "c128"]
 dtypes = pytest.mark.parametrize("dtype", DTYPES, ids=IDS)
@@ -562,6 +564,148 @@ def test_pf_grad_near_singular(n, dtype):
         assert relerr(g[k], ref[k]) < tol(dtype, 1e-4, 1e-9)
 
 
+# ------------------------------------------------------------ return_inv
+def assert_same(u, v, dtype, exact):
+    """Bit-for-bit, or (exact=False: the explicit polynomials, n <= 6) to an ulp: XLA's
+    CPU backend rounds log|p| of a complex p differently per program (fusion), the plain
+    calls' own gradient primal included."""
+    u, v = np.asarray(u), np.asarray(v)
+    if exact:
+        assert np.array_equal(u, v)
+    else:
+        e = tol(dtype, 1e-6, 1e-14)
+        assert np.allclose(u, v, rtol=e, atol=e)
+
+
+def unit_det(A):
+    """Each matrix scaled to |det| = 1 (|pf| = 1 when skew): det / pf and their
+    derivatives stay inside the float32 range at any n."""
+    logabs = np.linalg.slogdet(ref64(A))[1]
+    return (A * np.exp(-logabs / A.shape[-1])[..., None, None]).astype(A.dtype)
+
+
+def inv_cases(A, S):
+    """(f with return_inv=True, the plain f, input) for the four functions; slogpf / pf
+    skew-symmetrise their (already skew) input, which leaves it unchanged."""
+    with_inv = lambda f: lambda a: f(a, return_inv=True)
+    return [
+        (with_inv(f), f, x) for f, x in ((slogdet, A), (det, A), (slogpf, S), (pf, S))
+    ]
+
+
+@pytest.mark.parametrize("n", [4, 6, 24, 96])
+@dtypes
+def test_return_inv_values(n, dtype):
+    """return_inv=True appends the inverse (A^-1, or S^-1 of the skew-symmetrised input)
+    to the plain call's outputs, which stay the same: bit-for-bit past the polynomials.
+    The inverse is the one the gradients are formed from (the transposed slogdet
+    gradient, -2x the slogpf gradient), to round-off of the program's XLA ops. n = 4:
+    polynomials; 6: the pf polynomial, the generic LU; 24: the generic LU (on a GPU
+    cuSOLVER, det's "small" mode), the pf kernels; 96: the kernels."""
+    gen = np.random.default_rng(31)
+    A = unit_det(shifted((3, n, n), dtype, 3, gen))
+    S = unit_det(skew(randn((3, n, n), dtype, gen)))
+    x, y = jnp.asarray(A), jnp.asarray(S)
+    refs = [np.linalg.inv(ref64(A))] * 2 + [np.linalg.inv(ref64(S))] * 2
+    for (f, plain, a), ref in zip(inv_cases(x, y), refs):
+        out = f(a)
+        assert out[-1].shape == a.shape and out[-1].dtype == dtype
+        assert relerr(np.asarray(out[-1]), ref) < rel_tol(dtype)
+        for u, v in zip(out[:-1], jax.tree.leaves(plain(a))):
+            assert_same(u, v, dtype, n > 6)
+    close = tol(dtype, 1e-6, 1e-14)
+    g = grad_real_sum(lambda a: slogdet(a)[1], x)
+    inv = np.asarray(slogdet(x, return_inv=True)[2])
+    assert relerr(inv, np.swapaxes(g, -1, -2)) < close
+    g = grad_real_sum(lambda a: slogpf(a, skew_symmetrize=False)[1], y)
+    inv = np.asarray(slogpf(y, skew_symmetrize=False, return_inv=True)[2])
+    assert relerr(inv, -2 * g) < close
+
+
+@pytest.mark.parametrize("n", [4, 6, 96])
+@dtypes
+def test_return_inv_derivatives(n, dtype):
+    """Under jax.jvp the primal is the forward bit-for-bit (past the polynomials), the
+    inverse moves with -A^-1 dA A^-1 (slogpf / pf: dS skew) and the other outputs as in
+    the plain call (det / pf keep the adjugate derivative); jax.grad through the
+    inverse; second derivatives of logabs (the slog jvp rules are written in their own
+    outputs): -Re tr((A^-1 dA)^2), half that for the Pfaffian."""
+    gen = np.random.default_rng(32)
+    rt = rel_tol(dtype)
+    A = unit_det(shifted((3, n, n), dtype, 3, gen))
+    S = unit_det(skew(randn((3, n, n), dtype, gen)))
+    dA, dS = randn(A.shape, dtype, gen), skew(randn(A.shape, dtype, gen))
+    x, y = jnp.asarray(A), jnp.asarray(S)
+    inv64, sinv64 = np.linalg.inv(ref64(A)), np.linalg.inv(ref64(S))
+    tangents = [(dA, inv64)] * 2 + [(dS, sinv64)] * 2
+    W = randn((n, n), dtype, gen)  # a loss sum(W * inv): sum(S^-1) is 0 for skew S
+    for (f, plain, a), (da, inv) in zip(inv_cases(x, y), tangents):
+        dx = jnp.asarray(da)
+        primal, tangent = jax.jvp(f, (a,), (dx,))
+        for u, v in zip(f(a), primal):
+            assert_same(u, v, dtype, n > 6)
+        _, t_plain = jax.jvp(plain, (a,), (dx,))
+        for u, v in zip(tangent[:-1], jax.tree.leaves(t_plain)):
+            assert relerr(np.asarray(u), np.asarray(v)) < rt
+        assert relerr(np.asarray(tangent[-1]), -inv @ ref64(da) @ inv) < rt
+        g = grad_real_sum(lambda b: W * f(b)[-1], a)
+        invT = np.swapaxes(inv, -1, -2)
+        ref = -invT @ W @ invT
+        if plain in (slogpf, pf):  # a function of the skew part of its input
+            ref = 0.5 * (ref - np.swapaxes(ref, -1, -2))
+        assert relerr(g, ref) < rt
+    second = [
+        (lambda b: slogdet(b, return_inv=True)[1], x, dA, inv64, 1.0),
+        (lambda b: slogpf(b, return_inv=True)[1], y, dS, sinv64, 0.5),
+    ]
+    for logabs, a, da, inv, c in second:
+        dx = jnp.asarray(da)
+        d2 = jax.jvp(lambda b: jax.jvp(logabs, (b,), (dx,))[1], (a,), (dx,))[1]
+        X = inv @ ref64(da)
+        ref = -c * np.einsum("bij,bji->b", X, X).real
+        assert np.allclose(np.asarray(d2), ref, rtol=rt, atol=rt * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("n", [4, 24, 96])
+@dtypes
+def test_return_inv_singular_and_odd_n(n, dtype):
+    """The inverse of an exactly singular member is zero on every path, with finite
+    derivatives, and the other members' are unaffected; det / pf keep the plain call's
+    adjugate gradient there (pf: rank n-2 with one or two exact zero pivots, the
+    latter its lifted branch). Odd n: (0, -inf, 0) / (0, 0); batch dimensions are kept.
+    """
+    gen = np.random.default_rng(33)
+    A = unit_det(shifted((3, n, n), dtype, 3, gen))
+    A[0, :, 1] = 0.0  # rank n-1
+    A[1] = 0.0
+    S = unit_det(skew(randn((4, n, n), dtype, gen)))
+    S[0, 2, :] = 0.0  # rank n-2
+    S[0, :, 2] = 0.0
+    S[1] = 0.0
+    S[2, 0, :] = 0.0  # two zero rows / columns: still rank n-2
+    S[2, :, 0] = 0.0
+    S[2, 3, :] = 0.0
+    S[2, :, 3] = 0.0
+    x, y = jnp.asarray(A), jnp.asarray(S)
+    refs = [np.linalg.inv(ref64(A[2]))] * 2 + [np.linalg.inv(ref64(S[3]))] * 2
+    for (f, plain, a), ref in zip(inv_cases(x, y), refs):
+        inv = np.asarray(f(a)[-1])
+        assert np.all(inv[:-1] == 0) and relerr(inv[-1], ref) < rel_tol(dtype)
+        g = grad_real_sum(lambda b: f(b)[-1], a)
+        assert np.all(np.isfinite(g)) and np.all(g[:-1] == 0)
+        if plain in (det, pf):
+            g = grad_real_sum(lambda b: f(b)[0], a)
+            g0 = grad_real_sum(plain, a)
+            assert np.all(np.isfinite(g)) and relerr(g, g0) < tol(dtype, 1e-6, 1e-14)
+    s, l, inv = slogpf(jnp.zeros((2, 3, 7, 7), dtype), return_inv=True)
+    assert s.shape == l.shape == (2, 3) and inv.shape == (2, 3, 7, 7)
+    assert np.all(np.isneginf(np.asarray(l))) and np.all(np.asarray(inv) == 0)
+    p, inv = pf(jnp.ones((2, 7, 7), dtype), return_inv=True)
+    assert np.all(np.asarray(p) == 0) and inv.shape == (2, 7, 7)
+    s, l, inv = slogdet(jnp.asarray(randn((2, 3, n, n), dtype, gen)), return_inv=True)
+    assert s.shape == l.shape == (2, 3) and inv.shape == (2, 3, n, n)
+
+
 # ------------------------------------------------------------ generic fallback (CPU)
 @dtypes
 def test_cpu_fallback_warns_and_matches(dtype):
@@ -636,6 +780,8 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
         (det, x),
         (lambda a: slogpf(a)[1], s),
         (pf, s),
+        (lambda a: det(a, return_inv=True)[1], x),
+        (lambda a: pf(a, return_inv=True)[1], s),
     ]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -685,11 +831,19 @@ def test_vmap_matches_batched(dtype):
     S[1, :, 5] = 0.0
     S[1, 7, :] = 0.0
     S[1, :, 7] = 0.0
+    tr = lambda m: jnp.real(jnp.sum(m, axis=(-1, -2)))
     cases = [
         (slogdet, lambda o: o[1], A),
         (det, lambda o: jnp.real(o), A),
         (lambda a: slogpf(a, skew_symmetrize=False), lambda o: o[1], S),
         (lambda a: pf(a, skew_symmetrize=False), lambda o: jnp.real(o), S),
+        (lambda a: slogdet(a, return_inv=True), lambda o: o[1] + tr(o[2]), A),
+        (lambda a: det(a, return_inv=True), lambda o: jnp.real(o[0]) + tr(o[1]), A),
+        (
+            lambda a: pf(a, skew_symmetrize=False, return_inv=True),
+            lambda o: jnp.real(o[0]) + tr(o[1]),
+            S,
+        ),
     ]
     for f, s, x in cases:
         x = jnp.asarray(x)
@@ -731,6 +885,8 @@ def test_latency_mode_forward_and_grad(dtype):
     (g,) = vjp_fn((jnp.zeros_like(primal[0]), jnp.ones_like(primal[1])))
     inv = np.linalg.inv(ref64(A))
     assert relerr(np.asarray(g), np.swapaxes(inv, -1, -2)) < tol(dtype, 3e-3, 1e-9)
+    inv_k = np.asarray(slogdet(x, return_inv=True)[2])
+    assert relerr(inv_k, np.swapaxes(np.asarray(g), -1, -2)) < tol(dtype, 1e-6, 1e-14)
     S = skew(randn((2, n, n), dtype, gen))
     y = jnp.asarray(S)
     f = lambda a: slogpf(a, skew_symmetrize=False)
@@ -773,8 +929,9 @@ def test_latency_mode_kernels_trace_on_any_backend(dtype, monkeypatch):
         x = jnp.zeros((1, n, n), dtype)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FermixFallbackWarning)
-            for f in (slogdet, det, slogpf, pf):
-                # logabs of the slog pair, the value itself for det / pf
+            with_inv = [functools.partial(f, return_inv=True) for f in FUNCS]
+            for f in FUNCS + with_inv:
+                # logabs of the slog pair, the value itself for det / pf, the inverse
                 loss = lambda a: jnp.real(jax.tree.leaves(f(a))[-1]).sum()
                 for program in (f, jax.grad(loss)):
                     traced = str(jax.make_jaxpr(program)(x))

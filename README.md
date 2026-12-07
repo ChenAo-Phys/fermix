@@ -24,6 +24,7 @@ from fermix import slogdet, slogpf, det, pf
 
 A = jax.random.normal(jax.random.key(0), (4096, 128, 128), jnp.float32)
 sign, logabs = slogdet(A) # like jnp.linalg.slogdet, but faster
+sign, logabs, inv = slogdet(A, return_inv=True) # also the inverse matrices
 S = A - jnp.swapaxes(A, -1, -2)
 sign, logabs = slogpf(S) # Pfaffian of the skew-symmetric batch
 ```
@@ -32,6 +33,95 @@ Simply replace `slogdet` / `slogpf` / `det` / `pf` in your program by the functi
 
 All functions accept any leading batch dimensions, any matrix size, the four dtypes float32 / float64 / complex64 / complex128
 (the 64-bit ones need `jax_enable_x64`), and are `jit`/`vmap`/`grad`/`jvp` compatible. Conventions follow `jnp.linalg.slogdet`.
+All options are keyword-only.
+
+### `slogdet`
+
+```python
+sign, logabsdet = slogdet(a, *, prec=None, unroll_steps=None, block=None, return_inv=False)
+```
+
+Sign and natural logarithm of the absolute value of the determinant, det a = sign · exp(logabsdet).
+
+- `a`: shape `(..., n, n)`.
+- `sign`: shape `(...)`, the dtype of `a`: exactly ±1 for real matrices, a complex number of modulus 1 for complex ones,
+  0 for a singular matrix.
+- `logabsdet`: shape `(...)`, the real dtype (float32 for complex64, float64 for complex128); −inf for a singular matrix.
+- `return_inv=True` returns `(sign, logabsdet, inv)`, where `inv` = a⁻¹ has the shape and dtype of `a`. It comes from
+  the same LU factorisation (no second one) and costs about as much as a gradient. It is zero for an exactly
+  singular matrix.
+- Gradient: ∂ logabsdet / ∂a = a⁻ᵀ (no complex conjugation, as `jnp.linalg.slogdet`). The gradient of an exactly
+  singular matrix is zero, not NaN. With `return_inv=True` the inverse is differentiable too
+  (d a⁻¹ = −a⁻¹ da a⁻¹), and all three outputs can be differentiated twice (Hessians).
+- `prec`: the block-GEMM algorithm. `"tf32x3"` (default for float32 / complex64) uses tensor cores with fp32-level
+  accuracy; `"ieee"` is exact fp32, about 5 % slower. The 64-bit dtypes always run IEEE fp64.
+- `block`: the LU block size, 32, 64 or 128 (default: tuned per GPU and n). `unroll_steps`: unroll the panel's
+  column steps (default: tuned). Both only change speed, not the results beyond round-off.
+
+```python
+sign, logabsdet, inv = slogdet(A, return_inv=True)
+grads = jax.grad(lambda a: slogdet(a)[1].sum())(A)  # = inv.mT
+```
+
+### `det`
+
+```python
+d = det(a, *, prec=None, unroll_steps=None, block=None, return_inv=False)
+```
+
+The determinant, shape `(...)`, the dtype of `a`; 0 for a singular matrix. Same options as `slogdet`.
+
+- `return_inv=True` returns `(d, inv)`, `inv` = a⁻¹ as in `slogdet` (zero for a singular matrix).
+- Gradient: ∂ det / ∂a = adj(a)ᵀ, the transposed adjugate (= det(a) · a⁻ᵀ for a regular matrix). It stays finite
+  and correct for singular matrices: rank n − 1 gives the rank-1 adjugate, rank ≤ n − 2 gives zero.
+- `det` and its gradient overflow the 32-bit dtypes for large or badly scaled matrices (for example, |det| > 3·10³⁸
+  in float32). Use `slogdet` there.
+
+```python
+d, inv = det(A / 4, return_inv=True)
+```
+
+### `slogpf`
+
+```python
+sign, logabspf = slogpf(a, *, prec=None, skew_symmetrize=True, upd_warps=None, return_inv=False)
+```
+
+Sign and natural logarithm of the absolute value of the Pfaffian of skew-symmetric matrices (Sᵀ = −S, also for
+complex dtypes; no conjugation), pf S = sign · exp(logabspf), pf(S)² = det(S).
+
+- `a`: shape `(..., n, n)`. With `skew_symmetrize=True` (default) the function is evaluated at S = (a − aᵀ) / 2,
+  so `a` need not be exactly skew-symmetric. With `skew_symmetrize=False`, S = `a` must be exactly skew-symmetric
+  (saves one pass over the input).
+- `sign`, `logabspf`: shapes, dtypes and singular values as in `slogdet`. An odd n gives (0, −inf).
+- `return_inv=True` returns `(sign, logabspf, inv)`, `inv` = S⁻¹ (skew-symmetric, shape and dtype of `a`), formed
+  from the same Parlett–Reid factorisation. It is zero for an exactly singular S (always for odd n).
+- Gradient with respect to `a`: S⁻ᵀ / 2 (skew-symmetric); zero for an exactly singular S. With `return_inv=True`
+  the inverse is differentiable too (d S⁻¹ = −S⁻¹ dS S⁻¹, with dS skew-symmetric), also twice.
+- `prec` as in `slogdet`.
+- `upd_warps`: warps of the rank-2 update kernel (default: tuned).
+
+```python
+S = A - A.mT
+sign, logabspf, Sinv = slogpf(S, return_inv=True)
+```
+
+### `pf`
+
+```python
+p = pf(a, *, prec=None, skew_symmetrize=True, upd_warps=None, return_inv=False)
+```
+
+The Pfaffian, shape `(...)`, the dtype of `a`; 0 for a singular matrix or an odd n. Same options as `slogpf`.
+
+- `return_inv=True` returns `(p, inv)`, `inv` = S⁻¹ as in `slogpf`.
+- Gradient: ∂ pf / ∂a = pf(S) · S⁻ᵀ / 2, the Pfaffian adjugate, formed from the forward's own factors. It stays
+  finite and correct for singular matrices: rank n − 2 gives the rank-2 adjugate, rank ≤ n − 4 gives zero.
+- Like `det`, `pf` and its gradient overflow the 32-bit dtypes for large or badly scaled matrices. Use `slogpf` there.
+
+```python
+p, Sinv = pf(S / 4, return_inv=True)
+```
 
 ## Performance
 
@@ -51,10 +141,10 @@ jax.numpy (the generic fallback path), with batches that fill the GPU (2 GB of m
   (exact fp32, ~5 % slower); the 64-bit dtypes always run IEEE fp64.
 - Complex matrices are stored as separate real and imaginary arrays (Triton has no complex type), so they move
   twice the bytes and do four real products per complex one.
-- Memory: two (B, n, n) work buffers for the forward and about five more for the gradient.
+- Memory: two (B, n, n) work buffers for the forward and about five more for the gradient or `return_inv=True`.
 - Compile time is seconds to about a minute per shape and dtype (longest for the complex dtypes and around n ~ 1024); JAX's persistent compilation cache (`jax_compilation_cache_dir`) makes it a one-off.
 - `det` and `pf` overflow the 32-bit dtypes for large or badly scaled matrices, and so do their gradients; use `slogdet` and `slogpf` there.
-- Singular inputs are safe: the forward gives (0, −inf) and the gradients stay finite, never NaN.
+- Singular inputs are safe: the forward gives (0, −inf), the inverse of `return_inv=True` is zero, and the gradients stay finite, never NaN.
 
 ## Citation
 

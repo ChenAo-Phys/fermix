@@ -48,6 +48,7 @@ from ._fallback import (
     _pf_adj_coeffs,
     _pf_value,
     _pivot_index,
+    _zero_bad_inv,
 )
 from ._inverse import LEAF, _bgemm, _gather_layout, _inv_unit_lower
 from ._pf import _pf_core_factors
@@ -212,13 +213,15 @@ def _adj_perm(R, w, v, a12, g0, n, fld):
 
 
 # ------------------------------------------------------------------ driver
-def _pf_parts(S, n, fld, prec, upd_warps, adjugate):
+def _pf_parts(S, n, fld, prec, upd_warps, adjugate, inverse=False):
     """One run of the pf kernels (with factors) on the skew (B, n, n) batch given as
     parts: (sign, logabs, G, pf) with G = pf(S) S^-1 (adjugate=True; finite for
     singular S, see the module docstring) or S^-1 (adjugate=False; zero for an exactly
     singular S or an overflowing inverse) as a (B, n, n) array of the field, and
     pf = sgn(P) prod d_s the Pfaffian of the factors (0 for singular S). (sign, logabs)
-    are the forward's own, bit-identical to a plain call."""
+    are the forward's own, bit-identical to a plain call. inverse=True (with
+    adjugate=True: pf(return_inv=True)'s gradient) appends S^-1 as with
+    adjugate=False, from the same R, w, v (a second permutation gather)."""
     sign, logabs, fac = _pf_core_factors(S, n, fld, prec, upd_warps)
     gbufs, srcs, ds, pars, b, N = fac
     B = S[0].shape[0]
@@ -252,8 +255,9 @@ def _pf_parts(S, n, fld, prec, upd_warps, adjugate):
     at0 = dict(ra=0, ca=0, rb=0, cb=0, rc=0, cc=0)
     dims = dict(M=N, Nn=N, K=N, prec=prec, fld=fld)
 
-    def evaluate(dd):
-        """The formula for the pivots dd (d, or d with a second zero lifted)."""
+    def factors(dd):
+        """(R, w, v) of the formula for the pivots dd (d, or d with a second zero
+        lifted)."""
         dt_ = _pair_scale(dd, K)  # d~: pivot K and exact zeros -> 1
         dinv = fld.split(1 / dt_)
         ins = g_ins + [(idx, _vec(nb * N)), (dinv, _vec(h))]
@@ -271,18 +275,28 @@ def _pf_parts(S, n, fld, prec, upd_warps, adjugate):
         # R = Y^T D~^-1 Y is skew: the tiles on and below the diagonal + their mirror
         # (half the GEMM work; measured 0.91x of the pf backward at n = 512)
         R = _bgemm((Y, DY), 0, 1, None, ta=True, skew=True, **at0, **dims)
-        # w = R e_{a_K}, v = Y^T e_{a_K} (a_K = 2K); the assembly of
-        # -(a1 R + a2 (w v^T - v w^T)) is fused with the permutation gather
-        a1, a2, _ = _pf_adj_coeffs(dd, sgnP, K, adjugate)
+        # w = R e_{a_K}, v = Y^T e_{a_K} (a_K = 2K)
         aK = (2 * K)[:, None]
         w = tuple(jnp.take_along_axis(Rc, aK[:, :, None], axis=2)[:, :, 0] for Rc in R)
         v = tuple(jnp.take_along_axis(Yc, aK[:, None, :], axis=1)[:, 0, :] for Yc in Y)
+        return R, w, v
+
+    def gather(dd, Rwv, adj):
+        """-(a1 R + a2 (w v^T - v w^T)), adjugate or inverse coefficients, assembled
+        in the permutation gather."""
+        a1, a2, _ = _pf_adj_coeffs(dd, sgnP, K, adj)
         a12 = fld.split(jnp.stack([a1, a2], axis=1))
+        R, w, v = Rwv
         return fld.join(_adj_perm(R, w, v, a12, g0, n, fld))
 
-    G = _lifted_mean(d, K, evaluate, adjugate)
+    pfv = _pf_value(d, sgnP)
+    evaluate = lambda dd: gather(dd, factors(dd), adjugate)
     if not adjugate:
-        dK = jnp.take_along_axis(d, K[:, None], axis=1)[:, 0]
-        bad = (dK == 0) | ~jnp.all(jnp.isfinite(G), axis=(1, 2))
-        G = jnp.where(bad[:, None, None], 0, G)
-    return sign, logabs, G, _pf_value(d, sgnP)
+        return sign, logabs, _zero_bad_inv(evaluate(d), d, K), pfv
+    if not inverse:
+        return sign, logabs, _lifted_mean(d, K, evaluate, True), pfv
+    # S^-1 outside the cond, the same ops as the adjugate=False call above
+    Rwv = factors(d)
+    inv = _zero_bad_inv(gather(d, Rwv, False), d, K)
+    G = _lifted_mean(d, K, evaluate, True, lambda: gather(d, Rwv, True))
+    return sign, logabs, G, pfv, inv

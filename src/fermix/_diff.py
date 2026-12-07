@@ -3,7 +3,10 @@
 Pallas kernels (CUDA); otherwise the generic XLA implementations in _fallback are used
 with the same derivative rules. Complex inputs follow jnp.linalg's conventions: the
 sign is a unit complex number whose tangent is i Im(tr(A^-1 dA)) sign, logabs is real
-with tangent Re(tr(A^-1 dA))."""
+with tangent Re(tr(A^-1 dA)).
+
+return_inv=True (the *_inv_diff builders) also returns the inverse, from the very
+factorisation the gradient of the plain call uses, with tangent -A^-1 dA A^-1."""
 
 import functools
 import jax
@@ -60,34 +63,77 @@ def _slogpf_core(S, fld, prec, upd_warps, fast):
     return _slogpf_generic(S)
 
 
-def _parts(A, n, fld, prec, unroll_steps, block, fast, zero_singular=True):
+def _parts(A, n, fld, prec, unroll_steps, block, fast, zero_singular=True, **kw):
     """(sign, logabs, invT, LU, g0, zero) with LU as parts (see _field), from the
-    kernels or the generic path."""
+    kernels or the generic path. transpose=False (kw): A^-1 in place of A^-T."""
 
     def generic(A, N):
-        sign, logabs, invT, LU, g0, zero = _lu_parts_generic(A, N, zero_singular)
+        parts = _lu_parts_generic(A, N, zero_singular, **kw)
+        sign, logabs, invT, LU, g0, zero = parts
         return sign, logabs, invT, fld.split(LU), g0, zero
 
     if fast:
         b = _lu_block(n, _tune(fld.kind)) if block is None else block
         N = -(-n // b) * b  # the kernels pad to the block size
         kernels = lambda A: _lu_parts(
-            fld.split(A), n, fld, prec, unroll_steps, block, zero_singular
+            fld.split(A), n, fld, prec, unroll_steps, block, zero_singular, **kw
         )
         return _on_cuda(A, kernels, lambda A: generic(A, N))
     return generic(A, n)
 
 
-def _pf_grad_parts(S, n, fld, prec, upd_warps, fast, adjugate):
+def _pf_grad_parts(S, n, fld, prec, upd_warps, fast, adjugate, inverse=False):
     """(sign, logabs, G, pf) from the pf kernels' own factors (_pfinv._pf_parts) or
     the generic path, G = pf S^-1 (adjugate) or S^-1; (sign, logabs) are the
     forward's, bit-identical to a plain call, so the jvp rules return them as the
-    primal (one Parlett-Reid run serves value and gradient)."""
-    generic = lambda S: _pf_parts_generic(S, adjugate)
+    primal (one Parlett-Reid run serves value and gradient). inverse=True (with
+    the adjugate) appends S^-1."""
+    generic = lambda S: _pf_parts_generic(S, adjugate, inverse)
     if fast:
-        kernels = lambda S: _pf_parts(fld.split(S), n, fld, prec, upd_warps, adjugate)
+        kernels = lambda S: _pf_parts(
+            fld.split(S), n, fld, prec, upd_warps, adjugate, inverse
+        )
         return _on_cuda(S, kernels, generic)
     return generic(S)
+
+
+def _inv_tangent(inv, dA):
+    """d(A^-1) = -A^-1 dA A^-1 (full fp32 / fp64 products: XLA's default precision
+    takes TF32 for float32 on a GPU)."""
+    mm = functools.partial(jnp.matmul, precision=lax.Precision.HIGHEST)
+    return -mm(mm(inv, dA), inv)
+
+
+def _skew_part(dS):
+    """The skew-symmetric part of a tangent: slogpf / pf are functions on the
+    skew-symmetric matrices, so their derivatives are taken there (unchanged when
+    skew_symmetrize already made dS skew)."""
+    return 0.5 * (dS - jnp.swapaxes(dS, -1, -2))
+
+
+def _zero_bad(inv):
+    """inv zeroed for the members where it is not finite (overflow)."""
+    bad = ~jnp.all(jnp.isfinite(inv), axis=(-1, -2))
+    return jnp.where(bad[:, None, None], 0, inv)
+
+
+def _det_poly_parts(A):
+    """(det, adj(A)^T, A^-1) of the polynomial path (n <= 4): adj(A)^T = d det / dA,
+    A^-1 = adj(A) / det, zero for det = 0 (as the kernels') or an overflow."""
+    d, vjp = jax.vjp(_det_poly, A)
+    (G,) = vjp(jnp.ones_like(d))
+    inv = jnp.swapaxes(G, -1, -2) * _safe_recip(d)[:, None, None]
+    return d, G, _zero_bad(inv)
+
+
+def _pf_poly_parts(S):
+    """(pf, G, S^-1) of the polynomial path (n <= 6): G = d pf / dS with the skew
+    extension (= pf S^-T / 2), S^-1 = -2 G / pf, zero for pf = 0 or an overflow."""
+    p, vjp = jax.vjp(_pf_poly, S)
+    (G,) = vjp(jnp.ones_like(p))  # d pf / d s_ij on the strict upper triangle
+    G = 0.5 * (G - jnp.swapaxes(G, -1, -2))
+    inv = -2.0 * G * _safe_recip(p)[:, None, None]
+    return p, G, _zero_bad(inv)
 
 
 def _log_tangents(sign, dot, fld):
@@ -248,12 +294,14 @@ def _det_gradT(invT, LU, g0, zero, n, fld):
 
 
 def _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels):
-    """det's gradient in the "small" and "xla" modes (api._det_mode): (det, G) with
-    det from the generic LU (the forward's own value) and G = adj(A)^T from the same
-    LU, except for a batch with an exact zero pivot, where cuSOLVER's batched getrf is
-    not a valid factorisation and G comes from an exact LU instead (the primal is the
-    same exact 0 either way): the kernels' LU ("small") or, where the kernels cannot
-    run ("xla": float64 / complex128 on jaxlib < 0.9.2), _lu_masked."""
+    """det's gradient in the "small" and "xla" modes (api._det_mode): (det, G, invT,
+    zero) with det from the generic LU (the forward's own value) and G = adj(A)^T
+    from the same LU, except for a batch with an exact zero pivot, where cuSOLVER's
+    batched getrf is not a valid factorisation and G comes from an exact LU instead
+    (the primal is the same exact 0 either way): the kernels' LU ("small") or, where
+    the kernels cannot run ("xla": float64 / complex128 on jaxlib < 0.9.2),
+    _lu_masked. invT and zero are the generic LU's (return_inv: the inverse is
+    zeroed where a pivot is zero, so it never needs the exact LU)."""
     b = _lu_block(n, _tune(fld.kind)) if block is None else block
     N = -(-n // b) * b if kernels else n
     sign, logabs, invT, LU, g0, zero = _lu_parts_generic(A, N, False)
@@ -273,7 +321,7 @@ def _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels):
     else:
         exact = masked_lu
     G = lax.cond(batch_any(zero), exact, lambda A: G_gen, A)
-    return d, G
+    return d, G, invT, zero
 
 
 @functools.lru_cache(maxsize=None)
@@ -301,7 +349,7 @@ def _det_diff(n, dtype, prec, unroll_steps, block, fast):
             (G,) = vjp(jnp.ones_like(d))
         elif small:
             kernels = fast == "small"
-            d, G = _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels)
+            d, G, _, _ = _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels)
         else:
             parts = _parts(A, n, fld, prec, unroll_steps, block, fast, False)
             sign, logabs, invT, LU, g0, zero = parts
@@ -339,5 +387,141 @@ def _pf_diff(n, dtype, prec, upd_warps, fast):
             # d pf / dS = pf S^-T / 2 = -pf S^-1 / 2 (skew), continued to singular S
             G = -0.5 * adj
         return p, jnp.sum(G * dS, axis=(-1, -2))
+
+    return f
+
+
+# ================================================ return_inv=True: (..., inverse)
+def _zero_singular(inv, zero):
+    """inv zeroed for the members with an exact zero pivot (zero: the (B, N) mask)."""
+    return jnp.where(jnp.any(zero, axis=1)[:, None, None], 0, inv)
+
+
+@functools.lru_cache(maxsize=None)
+def _slogdet_inv_diff(n, dtype, prec, unroll_steps, block, fast):
+    """custom_jvp (sign, logabs, A^-1) on (B, n, n): A^-1 from the LU of slogdet's
+    gradient (the same array, untransposed), zero for a zero pivot; tangents as in
+    _slogdet_diff and -A^-1 dA A^-1. The jvp rule is written in f's own outputs, so
+    it can be differentiated again (Hessians)."""
+    fld = Field(dtype)
+
+    @jax.custom_jvp
+    def f(A):
+        if n <= DET_POLY_MAX:
+            d, _, inv = _det_poly_parts(A)
+            return (*_sign_log(d), inv)
+        parts = _parts(A, n, fld, prec, unroll_steps, block, fast, transpose=False)
+        return parts[:3]
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+        (A,), (dA,) = primals, tangents
+        out = f(A)
+        sign, _, inv = out
+        dot = jnp.sum(jnp.swapaxes(inv, -1, -2) * dA, axis=(-1, -2))
+        return out, (*_log_tangents(sign, dot, fld), _inv_tangent(inv, dA))
+
+    return f
+
+
+@functools.lru_cache(maxsize=None)
+def _slogpf_inv_diff(n, dtype, prec, upd_warps, fast):
+    """custom_jvp (sign, logabs, S^-1) on skew-symmetric (B, n, n): S^-1 from the
+    forward's Parlett-Reid factors (slogpf's gradient), zero for a zero pivot;
+    tangents as in _slogpf_diff and -S^-1 dS S^-1 on the skew part of dS; the jvp
+    rule is written in f's own outputs (Hessians)."""
+    fld = Field(dtype)
+
+    @jax.custom_jvp
+    def f(S):
+        if n <= PF_POLY_MAX:
+            p, _, inv = _pf_poly_parts(S)
+            return (*_sign_log(p), inv)
+        return _pf_grad_parts(S, n, fld, prec, upd_warps, fast, False)[:3]
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+        (S,), (dS,) = primals, tangents
+        out = f(S)
+        sign, _, inv = out
+        dS = _skew_part(dS)
+        dot = -0.5 * jnp.sum(inv * dS, axis=(-1, -2))  # S^-T = -S^-1
+        return out, (*_log_tangents(sign, dot, fld), _inv_tangent(inv, dS))
+
+    return f
+
+
+@functools.lru_cache(maxsize=None)
+def _det_inv_diff(n, dtype, prec, unroll_steps, block, fast):
+    """custom_jvp (det, A^-1) on (B, n, n): det and its adjugate tangent as in
+    _det_diff (finite for singular A), A^-1 from the same LU, zero for a zero pivot,
+    with tangent -A^-1 dA A^-1."""
+    fld = Field(dtype)
+    small = fast in ("small", "xla")
+
+    def lu(A):
+        """The LU parts with A^-1 (not zeroed for a zero pivot: the adjugate needs
+        U~^-1)."""
+        if small:  # the generic LU of the forward (_det_small_gradT)
+            return _lu_parts_generic(A, n, False, transpose=False)
+        opts = dict(zero_singular=False, transpose=False)
+        return _parts(A, n, fld, prec, unroll_steps, block, fast, **opts)
+
+    @jax.custom_jvp
+    def f(A):
+        if n <= DET_POLY_MAX:
+            d, _, inv = _det_poly_parts(A)
+            return d, inv
+        sign, logabs, inv, _, _, zero = lu(A)
+        return sign * jnp.exp(logabs), _zero_singular(inv, zero)
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+        (A,), (dA,) = primals, tangents
+        if n <= DET_POLY_MAX:
+            d, G, inv = _det_poly_parts(A)
+        elif small:
+            kernels = fast == "small"
+            parts = _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels)
+            d, G, invT, zero = parts
+            inv = _zero_singular(jnp.swapaxes(invT, -1, -2), zero)
+        else:
+            sign, logabs, inv, LU, g0, zero = lu(A)
+            d = sign * jnp.exp(logabs)
+            G = _det_gradT(jnp.swapaxes(inv, -1, -2), LU, g0, zero, n, fld)
+            inv = _zero_singular(inv, zero)
+        tangent = jnp.sum(G * dA, axis=(-1, -2)), _inv_tangent(inv, dA)
+        return (d, inv), tangent
+
+    return f
+
+
+@functools.lru_cache(maxsize=None)
+def _pf_inv_diff(n, dtype, prec, upd_warps, fast):
+    """custom_jvp (pf, S^-1) on skew-symmetric (B, n, n): pf and its adjugate
+    tangent as in _pf_diff, S^-1 from the same Parlett-Reid factors, zero for a zero
+    pivot, with tangent -S^-1 dS S^-1 on the skew part of dS."""
+    fld = Field(dtype)
+
+    @jax.custom_jvp
+    def f(S):
+        if n <= PF_POLY_MAX:
+            p, _, inv = _pf_poly_parts(S)
+            return p, inv
+        parts = _pf_grad_parts(S, n, fld, prec, upd_warps, fast, False)
+        return parts[0] * jnp.exp(parts[1]), parts[2]
+
+    @f.defjvp
+    def f_jvp(primals, tangents):
+        (S,), (dS,) = primals, tangents
+        if n <= PF_POLY_MAX:
+            p, G, inv = _pf_poly_parts(S)
+        else:
+            parts = _pf_grad_parts(S, n, fld, prec, upd_warps, fast, True, True)
+            p = parts[0] * jnp.exp(parts[1])  # sign, logabs
+            G = -0.5 * parts[2]  # the adjugate, as in _pf_diff
+            inv = parts[-1]  # S^-1, appended by inverse=True
+        tangent = jnp.sum(G * dS, axis=(-1, -2)), _inv_tangent(inv, _skew_part(dS))
+        return (p, inv), tangent
 
     return f

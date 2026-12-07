@@ -119,8 +119,8 @@ class Tune:
     pf_tn: int = 64
     pf_upd_warps: int = 4
     pf_upd_nt: int = 1
-    # the permutation gather (_pfinv._adj_perm: the pf gradient's adjugate;
-    # _inverse._gather_layout):
+    # the permutation gathers (_pfinv._adj_perm: the pf gradient's adjugate; also
+    # _inverse._perm: return_inv's A^-1, not tuned separately; _gather_layout):
     # elements of one pass of a program's loop over the columns, the widest pass,
     # warps. A pass takes min(pf_perm_tn, N) columns of pf_perm_tile // that many
     # rows: the wider it is, the more of each memory sector of its source rows it

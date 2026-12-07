@@ -10,13 +10,13 @@ reserved for user-facing documentation.
 
 | file | contents |
 |---|---|
-| `src/fermix/api.py` | public functions, dtype/device check, jaxlib gate of the 64-bit kernels (`_F64_DOT_JAXLIB`), `FermixFallbackWarning`, jitted dispatch |
+| `src/fermix/api.py` | public functions (`return_inv=True` appends the inverse), dtype/device check, jaxlib gate of the 64-bit kernels (`_F64_DOT_JAXLIB`), `FermixFallbackWarning`, jitted dispatch |
 | `src/fermix/_field.py` | `Field` (dtype, component dtype, k = 1 or 2 components), `CVal` (complex value as (re, im)), dtype-agnostic value ops, ref access (`ld` / `st` / `mld` / `mst`), `_pcall` |
-| `src/fermix/_diff.py` | `custom_jvp` cores of the four functions, `_det_gradT`, `_pf_grad_parts`, kernel / generic switch (`lax.platform_dependent`) |
+| `src/fermix/_diff.py` | `custom_jvp` cores of the four functions and of their `return_inv` forms (`*_inv_diff`), `_det_gradT`, `_pf_grad_parts`, kernel / generic switch (`lax.platform_dependent`) |
 | `src/fermix/_lu.py` | blocked LU kernels (inner panel, inter-panel update, U-row, trailing GEMM), `_lu_core` (`factors=True`) |
 | `src/fermix/_pf.py` | blocked Parlett–Reid kernels (pair-step panel in compacting or swap row order, mirrored lower-triangle update), `_pf_core` |
 | `src/fermix/_mgpu.py` | Mosaic GPU trailing update (TMA + TF32 `wgmma`) for the LU and the Parlett–Reid, its Triton patch kernels, per-block dispatch `mgpu_layout`, shared-memory budget `trail_layout`; design in the module docstring |
-| `src/fermix/_inverse.py` | packed-LU assembly, diagonal-block kernels, sub-block GEMM `_bgemm`, block-recursive inverse, `_permT` (A⁻ᵀ, gradients), `_lu_parts` |
+| `src/fermix/_inverse.py` | packed-LU assembly, diagonal-block kernels, sub-block GEMM `_bgemm`, block-recursive inverse, `_permT` (A⁻ᵀ, gradients) / `_perm` (A⁻¹, `return_inv`), `_lu_parts` |
 | `src/fermix/_pfinv.py` | pf / slogpf backward from the forward's factors: L̃ assembly, `Y = L̃⁻¹`, `R = Yᵀ D̃⁻¹ Y`, stable Pfaffian adjugate, permutation gather `_adj_perm`; derivation in the module docstring |
 | `src/fermix/_fallback.py` | generic XLA paths: `slogdet`, masked Parlett–Reid `slogpf`, `_lu_parts_generic`, `_lu_masked` (exact LU for singular batches), `_pf_parts_generic`, shared adjugate formula `_pf_adj_blocks` |
 | `src/fermix/_poly.py` | explicit polynomials (det n ≤ 4, pf n ≤ 6) |
@@ -70,6 +70,14 @@ Origin: `Hubbard_Next_Neighbor_SC/project/fast_linalg/fastslog.py` (frozen); dev
 - **Adjugate gradients (det, pf) come from one factorisation**: det from the packed LU's own diagonal, pf's
   adjugate from the Parlett–Reid factors (an LU of S has a non-skew backward error). Tests:
   `test_det_grad_near_singular`, `test_pf_grad_near_singular`.
+- **`return_inv` returns the gradient's own inverse.** slogdet / det: `_lu_parts(transpose=False)`, the same Z as
+  the gradient, gathered untransposed by `_perm` (a row-strip gather like `_adj_perm`) instead of transposed by
+  `_permT`; slogpf / pf: `_pf_parts`'s S⁻¹ (adjugate=False). pf's jvp needs the adjugate and S⁻¹ together
+  (`inverse=True`); S⁻¹ is formed outside the second-zero `lax.cond`, with the forward's op sequence. The inverse
+  is zero for an exact zero pivot (det masks it after `_det_gradT`, which needs U~⁻¹ unmasked). The slog jvp rules
+  are written in f's own outputs (second derivatives work); det / pf keep their adjugate tangent from the factors.
+  The inverse's tangent −A⁻¹ dA A⁻¹ uses `Precision.HIGHEST` matmuls (XLA's default is TF32 for float32 on GPU).
+  Tests: `test_return_inv_values`, `test_return_inv_derivatives`, `test_return_inv_singular_and_odd_n`.
 - **Cheap under `jax.vmap`.** Inside a vmap each call has B = 1, and a `lax.cond` on a batched predicate becomes a
   `select` that runs both branches: batch-level predicates go through `_common.batch_any` (a `custom_vmap` that also
   reduces over the mapped axis); the branches must agree wherever both are valid. Batch-level float reductions that

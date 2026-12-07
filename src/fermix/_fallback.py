@@ -117,11 +117,11 @@ def _lu_masked(A):
     return lax.fori_loop(0, n, step, (A, piv, perm))
 
 
-def _lu_parts_generic(A, N, zero_singular=True, lu_fn=lax.linalg.lu):
+def _lu_parts_generic(A, N, zero_singular=True, lu_fn=lax.linalg.lu, transpose=True):
     """(sign, logabs, invT, LU, g0, zero) with the same conventions as
-    _inverse._lu_parts: A[g0] = L U, invT = A^-T formed with zero pivots replaced by 1
-    (finite for singular A; no conjugation, so it is the holomorphic derivative of
-    log det for complex A).
+    _inverse._lu_parts: A[g0] = L U, invT = A^-T (transpose=False: A^-1) formed with
+    zero pivots replaced by 1 (finite for singular A; no conjugation, so it is the
+    holomorphic derivative of log det for complex A).
 
     N >= n is the padded size the kernel path's outputs have (a multiple of its LU
     block). The factorisation and the solves always run on the unpadded n x n system
@@ -142,7 +142,7 @@ def _lu_parts_generic(A, N, zero_singular=True, lu_fn=lax.linalg.lu):
     bad = ~jnp.all(jnp.isfinite(X), axis=(-1, -2))
     if zero_singular:
         bad = bad | jnp.any(zero, axis=-1)
-    invT = jnp.where(bad[:, None, None], 0, jnp.swapaxes(X, -1, -2))
+    invT = jnp.where(bad[:, None, None], 0, jnp.swapaxes(X, -1, -2) if transpose else X)
     if N == n:
         return sign, logabs, invT, lu, perm, zero
     B, m = A.shape[0], N - n
@@ -196,19 +196,28 @@ def _second_zero(d, K):
     return has2, is2
 
 
-def _lifted_mean(d, K, evaluate, adjugate):
+def _lifted_mean(d, K, evaluate, adjugate, plain=None):
     """G = evaluate(d) (the adjugate formula for one exact zero pivot at most), or, for
     a batch with a member holding a second exact zero pivot, the mean of the lifted
     evaluations (see _second_zero); only the adjugate needs it (S^-1 of a singular
-    member is zero-guarded)."""
+    member is zero-guarded). plain: evaluate(d) from pieces computed outside the cond
+    (pf(return_inv=True)'s gradient shares them with S^-1)."""
     if not adjugate:
         return evaluate(d)
     has2, is2 = _second_zero(d, K)
+    regular = (lambda: evaluate(d)) if plain is None else plain
 
     def lifted(_):
         return 0.5 * (evaluate(jnp.where(is2, 1, d)) + evaluate(jnp.where(is2, -1, d)))
 
-    return lax.cond(batch_any(has2), lifted, lambda _: evaluate(d), None)
+    return lax.cond(batch_any(has2), lifted, lambda _: regular(), None)
+
+
+def _zero_bad_inv(G, d, K):
+    """S^-1 zeroed for an exactly singular member (d_K = 0) or an overflowing one."""
+    dK = jnp.take_along_axis(d, K[:, None], axis=1)[:, 0]
+    bad = (dK == 0) | ~jnp.all(jnp.isfinite(G), axis=(1, 2))
+    return jnp.where(bad[:, None, None], 0, G)
 
 
 def _pf_adj_coeffs(d, sgnP, K, adjugate):
@@ -249,8 +258,9 @@ def _pf_adj_blocks(d, Y, R, sgnP, K, adjugate):
     return -PT
 
 
-def _pf_parts_generic(S, adjugate):
-    """(sign, logabs, G, pf) with the conventions of _pfinv._pf_parts, from the
+def _pf_parts_generic(S, adjugate, inverse=False):
+    """(sign, logabs, G, pf[, S^-1]) with the conventions of _pfinv._pf_parts (inverse
+    as there), from the
     masked Parlett-Reid of _slogpf_generic extended to keep the factor L (the w / tau
     vectors of the pair steps, rows permuted along), the reduced matrix T (its pair
     entries are the pivots) and the permutation. (sign, logabs) run the very same
@@ -297,7 +307,8 @@ def _pf_parts_generic(S, adjugate):
     eye = jnp.broadcast_to(jnp.eye(n, dtype=dt), (B, n, n))
     iperm = jnp.argsort(perm, axis=1)  # G_S[perm[f], perm[c]] = PT[f, c]
 
-    def evaluate(dd):
+    def factors(dd):
+        """Y = L~^-1 and R = Y^T D~^-1 Y for the pivots dd."""
         dt_ = _pair_scale(dd, K)
         # L~: the a columns scaled by 1/d~, unit diagonal
         scale = jnp.stack([1 / dt_, jnp.ones_like(dt_)], axis=2).reshape(B, n)
@@ -306,16 +317,25 @@ def _pf_parts_generic(S, adjugate):
         Yr = Y.reshape(B, h, 2, n)
         DY = jnp.stack([Yr[:, :, 1], -Yr[:, :, 0]], axis=2) / dt_[:, :, None, None]
         R = jnp.matmul(jnp.swapaxes(Y, 1, 2), DY.reshape(B, n, n), precision=hp)
-        PT = _pf_adj_blocks(dd, Y, R, sgnP, K, adjugate)
+        return Y, R
+
+    def gather(dd, YR, adj):
+        Y, R = YR
+        PT = _pf_adj_blocks(dd, Y, R, sgnP, K, adj)
         G = jnp.take_along_axis(PT, iperm[:, :, None], axis=1)
         return jnp.take_along_axis(G, iperm[:, None, :], axis=2)
 
-    G = _lifted_mean(d, K, evaluate, adjugate)
+    pfv = _pf_value(d, sgnP)
+    evaluate = lambda dd: gather(dd, factors(dd), adjugate)
     if not adjugate:
-        dK = jnp.take_along_axis(d, K[:, None], axis=1)[:, 0]
-        bad = (dK == 0) | ~jnp.all(jnp.isfinite(G), axis=(1, 2))
-        G = jnp.where(bad[:, None, None], 0, G)
-    return sign, log, G, _pf_value(d, sgnP)
+        return sign, log, _zero_bad_inv(evaluate(d), d, K), pfv
+    if not inverse:
+        return sign, log, _lifted_mean(d, K, evaluate, True), pfv
+    # S^-1 outside the cond, the same ops as the adjugate=False call above
+    YR = factors(d)
+    inv = _zero_bad_inv(gather(d, YR, False), d, K)
+    G = _lifted_mean(d, K, evaluate, True, lambda: gather(d, YR, True))
+    return sign, log, G, pfv, inv
 
 
 def _slogpf_generic(S):
