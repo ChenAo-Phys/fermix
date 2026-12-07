@@ -1076,11 +1076,14 @@ def test_vmap_matches_batched(n, dtype):
     select that evaluates both branches on every call (det gradient 2.5x slower at
     n = 8 on an H200). The jaxpr check counts the conds that survive vmap. n = 12: on
     a GPU the single-tile kernels, which decide per matrix inside the kernel (no cond
-    at all); n = 36: the blocked kernels and the generic LU. The round-off of the
-    generic path's solves grows with n (jax 0.7.1 on x86: 1.3e-14 at n = 36)."""
+    at all); n = 36: the blocked kernels and the generic LU. The gap is the round-off
+    of the inverse, which scales with the condition number: the shift grows like the
+    spectral radius of the noise (sqrt(n)), so cond(A) stays <= 250 at either n (a
+    fixed shift of 2 gave 3172 at n = 36: 52 eps on GitHub's runners); with it the gap
+    is <= 3 eps on x86 with jax 0.7.1 and 0.12.1."""
     gen = np.random.default_rng(5)
     close = tol(dtype, 1e-6, 1e-14) * max(1.0, n / 12)
-    A = shifted((4, n, n), dtype, 2, gen)
+    A = shifted((4, n, n), dtype, 2 * np.sqrt(n / 12), gen)
     A[0, :, 3] = 0.0  # exact zero pivot: det's singular branch
     S = skew(randn((4, n, n), dtype, gen))
     S[0, 2, :] = 0.0  # rank n-2: the pf adjugate with one zero pivot
