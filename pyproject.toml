@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fermix"
-version = "0.1.1"
+version = "0.2.0"
 description = "Fast batched real and complex determinants and Pfaffians on GPU with JAX/Pallas kernels, with singular-safe gradients"
 readme = "README.md"
 requires-python = ">=3.11"

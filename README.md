@@ -159,7 +159,7 @@ jax.numpy (the generic fallback path), with batches that fill the GPU (2 GB of m
   author  = {Chen, Ao},
   title   = {{fermix}: Fast batched determinants and Pfaffians in {JAX}},
   year    = {2026},
-  version = {0.1.1},
+  version = {0.2.0},
   url     = {https://github.com/ChenAo-Phys/fermix}
 }
 ```
