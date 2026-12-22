@@ -1,5 +1,5 @@
 """Generic XLA implementations (any backend; float32, float64, complex64, complex128)
-used when the Pallas kernels do not apply: LU-based slogdet, a masked batched
+used when the Triton kernels do not apply: LU-based slogdet, a masked batched
 Parlett-Reid slogpf, and the LU parts (packed factors, permutation, zero-pivot mask,
 U~-based inverse) consumed by the singular-safe gradients in _diff.
 

@@ -17,12 +17,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.12", "3.13"]
         jax: ["latest"]
         include:
-          # the declared lower bound (pyproject: jax >= 0.7.1)
-          - python-version: "3.11"
-            jax: "0.7.1"
+          # the declared lower bound (pyproject: jax >= 0.11.0, jax-triton 0.5's floor)
+          - python-version: "3.12"
+            jax: "0.11.0"
     env:
       JAX_PLATFORMS: cpu
     steps:

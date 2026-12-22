@@ -5,28 +5,28 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fermix"
-version = "0.2.0"
-description = "Fast batched real and complex determinants and Pfaffians on GPU with JAX/Pallas kernels, with singular-safe gradients"
+version = "0.3.0"
+description = "Fast batched real and complex determinants and Pfaffians on GPU with JAX and Triton kernels, with singular-safe gradients"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Ao Chen", email = "aochen@caltech.edu" }]
-keywords = ["jax", "pallas", "determinant", "pfaffian", "gpu", "variational monte carlo"]
+keywords = ["jax", "triton", "determinant", "pfaffian", "gpu", "variational monte carlo"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
     "Environment :: GPU :: NVIDIA CUDA",
     "Operating System :: POSIX :: Linux",
 ]
-# jax 0.7.1 is the first release exporting pallas.triton.load / .store, which the
-# kernels use for masked access; older jax cannot run them. The float64 / complex128
-# kernels need jaxlib >= 0.9.2 (older Triton cannot lower float64 dots); below that
-# those dtypes take the generic path (api._F64_DOT_JAXLIB).
-dependencies = ["jax>=0.7.1", "numpy"]
+
+dependencies = [
+    "jax>=0.11.0",
+    "numpy",
+    "jax-triton>=0.5,<0.6; sys_platform == 'linux'",
+]
 
 [project.optional-dependencies]
 test = ["pytest"]
@@ -45,9 +45,12 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 
 [tool.black]
-target-version = ["py311"]
+target-version = ["py312"]
 
 [tool.pyright]
 include = ["src/fermix", "tests"]
-pythonVersion = "3.11"
+# Triton's DSL: Python syntax that the Triton compiler gives its own meaning (and
+# checks); a Python type checker has nothing to say about it
+exclude = ["src/fermix/_kernels"]
+pythonVersion = "3.12"
 typeCheckingMode = "standard"

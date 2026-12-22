@@ -1,6 +1,6 @@
 """Differentiable cores: custom JVPs for slogdet / slogpf (log-derivatives) and det / pf
 (adjugate-type derivatives that stay finite for singular inputs). ``fast`` selects the
-Pallas kernels (CUDA); otherwise the generic XLA implementations in _fallback are used
+Triton kernels (CUDA); otherwise the generic XLA implementations in _fallback are used
 with the same derivative rules. Complex inputs follow jnp.linalg's conventions: the
 sign is a unit complex number whose tangent is i Im(tr(A^-1 dA)) sign, logabs is real
 with tangent Re(tr(A^-1 dA)).
@@ -13,8 +13,8 @@ call's bit-for-bit only where both take the same path.
 ``fast`` is the path api chose for the call: "tile" (the single-tile kernels of
 _tile), True (the blocked kernels), False (generic) and, for det, "small" / "xla".
 
-No jvp rule calls a kernel: a Pallas kernel cannot be differentiated (its aliased
-buffers have no JVP), so a rule that ran one could not be differentiated again. Every
+No jvp rule calls a kernel: a kernel call cannot be differentiated (jax-triton's
+primitive has no JVP), so a rule that ran one could not be differentiated again. Every
 rule takes what it needs from a custom_jvp function -- the inverse (*_inv_diff) or,
 for det / pf past their polynomials, the adjugate (*_adj_diff) -- whose own rule is
 written in its outputs. Derivatives of any order therefore reduce to one kernel run
@@ -49,13 +49,20 @@ from ._poly import (
     _sign_log,
 )
 from ._tile import _lu_tile, _pf_tile
+from ._triton import compiling
 
 
 def _on_cuda(x, kernels, generic):
     """Run ``kernels`` when lowering for CUDA and ``generic`` elsewhere (a committed CPU
-    array reaching a traced call would otherwise hit the Pallas lowering); both must
-    return identical shapes/dtypes."""
-    return lax.platform_dependent(x, cuda=kernels, default=generic)
+    array reaching a traced call would otherwise hit the kernels' lowering); both must
+    return identical shapes/dtypes. The kernel branch is traced inside a compile
+    scope (_triton.compiling): its Triton kernels compile in parallel."""
+
+    def scoped(x):
+        with compiling():
+            return kernels(x)
+
+    return lax.platform_dependent(x, cuda=scoped, default=generic)
 
 
 def _slogdet_core(A, fld, prec, unroll_steps, block, fast):
@@ -273,7 +280,7 @@ def _det_small_gradT(A, n, fld, prec, unroll_steps, block, kernels):
     from the same LU, except for a batch with an exact zero pivot, where cuSOLVER's
     batched getrf is not a valid factorisation and G comes from an exact LU instead
     (the primal is the same exact 0 either way): the kernels' LU ("small") or, where
-    the kernels cannot run ("xla": float64 / complex128 on jaxlib < 0.9.2),
+    the kernels cannot run ("xla": a CUDA GPU without a usable jax-triton),
     _lu_masked. invT and zero are the generic LU's (return_inv: the inverse is
     zeroed where a pivot is zero, so it never needs the exact LU)."""
     b = _lu_block(n, _tune(fld.kind)) if block is None else block

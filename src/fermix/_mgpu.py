@@ -9,25 +9,25 @@ is an sm_90a instruction; its own tensor-core instruction, tcgen05.mma, keeps th
 accumulator in tensor memory and jax 0.12.1 lowers it for f16 / fp8 / i8 operands
 only, not TF32), so a Blackwell form would be a second kernel body.
 
-LU (in place of _lu._lu_gemm_kernel): C - L U. The Triton kernel gathers the rows of L
-and C through ``src``; TMA cannot gather, but it does not have to: ``src`` is a swap
-permutation (the inner panels move a pivot row to its column's position and the row
-that was there to the pivot's old place), so it is the identity on the trailing rows
-except for the at most b of them that take the place of a pivot row. A small Triton
-kernel (_lu_patch_kernel) first moves those displaced rows -- the non-pivot rows
-among the block's first b -- to the pivot positions inside P, and the Mosaic kernel
-then updates every trailing row in place. The trailing matrix it leaves is the
-Triton GEMM's, so the panels and the U-row kernel are shared; the gradient's
+LU (in place of the Triton kernel lu_gemm): C - L U. The Triton kernel gathers the
+rows of L and C through ``src``; TMA cannot gather, but it does not have to: ``src``
+is a swap permutation (the inner panels move a pivot row to its column's position and
+the row that was there to the pivot's old place), so it is the identity on the
+trailing rows except for the at most b of them that take the place of a pivot row. A
+small Triton kernel (_kernels.patch.lu_patch) first moves those displaced rows -- the
+non-pivot rows among the block's first b -- to the pivot positions inside P, and the
+Mosaic kernel then updates every trailing row in place. The trailing matrix it leaves
+is the Triton GEMM's, so the panels and the U-row kernel are shared; the gradient's
 packed-LU assembly follows the moved L rows (_inverse._packed_lu).
 
-Parlett-Reid (in place of _pf._pf_update_kernel): the skew update C - tau w^T +
+Parlett-Reid (in place of the Triton kernel pf_update): the skew update C - tau w^T +
 w tau^T on the tiles on and below the diagonal, each stored a second time as its
 mirror image. The Triton update compacts the remaining rows, a two-dimensional
-gather; here the panel orders the next block by a swap (_pf._pf_swap_order), which
-leaves the trailing square in place except for at most b / 2 rows and columns per
-block, and those the Mosaic kernel writes itself: a small Triton kernel before it
-(_pf_patch_kernel) gathers the one operand buffer, puts the rows into dead rows of
-C and hands over the columns as b / 2 more operand columns."""
+gather; here the panel orders the next block by a swap (its SWAP form), which leaves
+the trailing square in place except for at most b / 2 rows and columns per block, and
+those the Mosaic kernel writes itself: a small Triton kernel before it
+(_kernels.patch.pf_patch) gathers the one operand buffer, puts the rows into dead
+rows of C and hands over the columns as b / 2 more operand columns."""
 
 import functools
 import inspect
@@ -37,10 +37,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.custom_batching import custom_vmap
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import triton as plgpu
-from ._field import ld, mld, mst, where, _pcall
-from ._common import _blk_spec, _cc_major, _full, _shared, _split_blk, _vec, isum
+from ._common import _cc_major, _shared
+from ._triton import Aux, InOut, Out, _tcall, kernels, outs
 
 # the jax releases the kernels of this file run on: from the one they were written
 # against up to (not including) the first series the suite has not run on. Mosaic GPU
@@ -57,6 +55,13 @@ SMEM_BYTES = 232448 - 2048
 # what is kept
 _TF32_KEPT = np.uint32(0xFFFFE000)
 _TF32_HALF = np.uint32(0x00001000)
+
+
+def _pl() -> Any:
+    """jax.experimental.pallas, imported on first use (as _plm)."""
+    from jax.experimental import pallas
+
+    return pallas
 
 
 def _plm() -> Any:
@@ -184,7 +189,7 @@ def _trail_kernel(*refs, k, n, r0, b, tm, tn, nt, nbuf, tiles, pf=False, nin=3):
     ``pf`` (Parlett-Reid): the skew-symmetric update L U = tau w^T - w tau^T, both
     sides read from one (n, b + b / 2) buffer G = [tau | w | x] that holds the
     block's b / 2 tau vectors, its w vectors and the columns of the displaced rows,
-    rows in the next block's order (see _pf_patch_kernel): the row tiles take all
+    rows in the next block's order (see kernels.patch.pf_patch): the row tiles take all
     of it, the column strip its first b columns, and the products run over
     16-column slices of the two, so no second operand buffer (H = G Pm, w in
     tau's columns and -tau in w's) exists. Inputs G, P and the Q the outputs alias
@@ -198,7 +203,7 @@ def _trail_kernel(*refs, k, n, r0, b, tm, tn, nt, nbuf, tiles, pf=False, nin=3):
     whose C entries are stale and the (n + pad,) float32 mask is 0 there: those
     columns of every C tile are read as zero and receive -x e^T instead, so the
     replacement is exact and never a cancellation."""
-    plm = _plm()
+    pl, plm = _pl(), _plm()
     hb = b // 2
     if pf:
         l_refs, p_refs = refs[:k], refs[k : 2 * k]
@@ -489,77 +494,22 @@ def _trail_call(ops, Q, *, fld, blk, b, tm, tn, nt, nbuf, aux=()):
 
 
 # --------------------------------------------- displaced rows (Triton, 4 warps)
-def _lu_patch_kernel(p_ref, pos_ref, *rest, n, r0, b, tn):
-    """Moves the rows the Mosaic kernel cannot see in place, before it runs. A row
-    among the block's first b that was not chosen as a pivot goes to the position
-    pos >= b of the pivot row that took its column (see _lu_inner_kernel): its
-    trailing part is copied over that row of P (dead: the U-row kernel has taken
-    what it held) and, in the panel columns [r0, s0), its L row trades places with
-    the pivot row's, so that the update finds every trailing row in place and the
-    gradient's assembly finds the pivot row's L entries at the head row
-    (_inverse._packed_lu follows). One b x tn tile of the trailing columns per
-    program; the first program of a matrix also swaps the L rows. r0 static or
-    from a ref (dynamic offsets). Recomputing the displaced rows after the update
-    instead (a Triton GEMM of up to b rows per block, the first version) cost the
-    slogdet forward 4 % (float32) to 7 % (complex64) at n = 1024."""
-    r0, rest = _split_blk(r0, rest)
-    del rest  # the aliased output
-    j = pl.program_id(1)
-    c0 = r0 + b + j * tn
-    args = (p_ref, pos_ref, j, c0, n, r0, b, tn)
-    if not isinstance(r0, int):
-        pl.when(c0 < n)(lambda: _lu_patch_body(*args))
-        return
-    _lu_patch_body(*args)
-
-
-def _lu_patch_body(p_ref, pos_ref, j, c0, n, r0, b, tn):
-    cj = lax.broadcasted_iota(jnp.int32, (tn,), 0)
-    cmask = ((c0 + cj) < n)[None, :]
-    head = pl.ds(r0, b)
-    cols = pl.ds(c0, tn)
-    pos = pos_ref[head]
-    moved = pos >= b  # not a pivot: displaced to the position r0 + pos
-    dst = r0 + jnp.where(moved, pos, b)
-    C = mld(p_ref, (head, cols), mask=cmask)
-    mst(p_ref, (dst, cols), C, mask=moved[:, None] & cmask)
-
-    def swap():
-        ch = 32  # rows per pass (every element is loaded and stored by one thread)
-        cb = r0 + lax.broadcasted_iota(jnp.int32, (b,), 0)
-        ri = lax.broadcasted_iota(jnp.int32, (ch,), 0)
-        for h0 in range(0, b, ch):
-            pos_c = pos_ref[pl.ds(r0 + h0, ch)]
-            mv = jnp.broadcast_to((pos_c >= b)[:, None], (ch, b))
-            there = r0 + jnp.where(pos_c >= b, pos_c, b)
-            here_idx = ((r0 + h0 + ri)[:, None], cb[None, :])
-            there_idx = (there[:, None], cb[None, :])
-            l_here = mld(p_ref, here_idx, mask=mv)
-            l_there = mld(p_ref, there_idx, mask=mv)
-            mst(p_ref, there_idx, l_here, mask=mv)
-            mst(p_ref, here_idx, l_there, mask=mv)
-
-    pl.when(j == 0)(swap)
-
-
-def _lu_patch_launch(P, pos, *offset, fld, r0, b, tn, ncol, num_warps):
-    """The call of _lu_patch_kernel for one configuration (through _shared: the
-    grid class ncol, not the block, is what the blocks of the throughput regime
-    have in common)."""
+def _lu_patch_launch(P, pos, off, *, b, tn, ncol, num_warps):
+    """The call of kernels.patch.lu_patch for one configuration (through _shared:
+    the grid class ncol, not the block, is what the blocks have in common)."""
     B, n, _ = P[0].shape
-    kern = functools.partial(_lu_patch_kernel, n=n, r0=r0, b=b, tn=tn)
-    ins = [(P, _full(n)), (pos, _vec(n))]
-    ins += [(x, _blk_spec()) for x in offset]
-    outs = [(fld.structs((B, n, n)), _full(n))]
-    grid = (B, ncol)
-    return _pcall(kern, ins, outs, grid, aliases={0: 0}, num_warps=num_warps)[0]
+    args = [InOut(P), pos, Aux(off)]
+    kernel = kernels("patch").lu_patch
+    consts = dict(N=n, BW=b, TN=tn)
+    return _tcall(kernel, args, (B, ncol), consts, num_warps=num_warps)[0]
 
 
-def _lu_patch_call(P, pos, *, fld, blk, b, tn, num_warps):
+def _lu_patch_call(P, pos, *, blk, b, tn, num_warps):
+    """P with the rows the block's pivots displaced moved into place (see
+    kernels.patch.lu_patch); blk: the block with a dynamic offset."""
     ncol = blk.grid(-(-(blk.mp - b) // tn))
-    key = dict(fld=fld, r0=blk.r0, b=b, tn=tn, ncol=ncol, num_warps=num_warps)
-    offset = (blk.blk,) if blk.lat else ()
-    return _shared(_lu_patch_launch, **key)(P, pos, *offset)
+    key = dict(b=b, tn=tn, ncol=ncol, num_warps=num_warps)
+    return _shared(_lu_patch_launch, **key)(P, pos, blk.blk)
 
 
 def _gemm_mgpu_call(P, Q, UT, pos, *, fld, blk, b, layout, nt, tn, num_warps):
@@ -567,124 +517,33 @@ def _gemm_mgpu_call(P, Q, UT, pos, *, fld, blk, b, layout, nt, tn, num_warps):
     (U rows in Q[r0:s0], and transposed in the (B, n, b) buffer UT that the U-row
     kernel stored), rows in the order of the panel's swap permutation ``pos``; tn:
     the column tile of the Triton kernel that moves the displaced rows. Returns
-    (Q, P): P is rewritten (see _lu_patch_kernel)."""
+    (Q, P): P is rewritten (see kernels.patch.lu_patch)."""
     tm, tk, nbuf = layout
-    P = _lu_patch_call(P, pos, fld=fld, blk=blk, b=b, tn=tn, num_warps=num_warps)
+    P = _lu_patch_call(P, pos, blk=blk, b=b, tn=tn, num_warps=num_warps)
     lay = dict(fld=fld, blk=blk, b=b, tm=tm, tn=tk, nt=nt, nbuf=nbuf)
     return _trail_call((P, UT), Q, **lay), P
 
 
 # ------------ Parlett-Reid: the operands of the update's displaced rows (Triton)
-def _slots(slot_ref, r0, b):
-    """The displaced rows of a block from the panel's slot table: (valid, head row,
-    position), each (b / 2,), with harmless stand-ins in the unused slots (the
-    block's first row and its first trailing position)."""
-    hb = b // 2
-    holes = slot_ref[pl.ds(r0, hb)]
-    heads = slot_ref[pl.ds(r0 + hb, hb)]
-    valid = holes >= 0
-    return valid, jnp.where(valid, heads, r0), jnp.where(valid, holes, r0 + b)
-
-
-def _pf_patch_kernel(p_ref, src_ref, slot_ref, g_ref, *rest, n, r0, b, bi, tn):
-    """Prepares the Mosaic update of a swap-order block, which then writes the
-    displaced rows itself (a kernel that rewrote them after the update lost all of
-    the Mosaic kernel's gain: the columns are strided stores, one element per
-    memory sector). With t_j the head row that moves to the open position pos_j
-    (the slot table of _pf_swap_order) and R[j, i] = M[t_j, src_i] its row in the
-    next order's columns, the next matrix before the update is M[i, i'] except in
-    the rows pos_j, which are R[j], and the columns pos_j, which are -R[j]. So this
-    kernel, on the tn next positions of one program,
-
-      - gathers the update's operand: obuf[i] = [tau | w](src_i), the b / 2 tau
-        vectors and the b / 2 w vectors of the panel's gbuf (which interleaves
-        them per inner block) in the next order's rows. The rank-b term of every
-        row and column, displaced or not, is then tau_i . w_i' - w_i . tau_i';
-      - copies R[j] into row pos_j of P (a dead row: it held a pair row);
-      - gives the update the columns as a product: R^T goes into the last b / 2
-        columns of obuf and the one-hot selectors (i == pos_j) into ebuf, so that
-        the kernel subtracts R[j, i] at column pos_j of every row i -- from a C
-        whose columns pos_j it reads as zero: the mask ``keep`` (B, n + pad), 0 at
-        the open positions, 1 elsewhere. A one-hot operand passes the tensor core
-        exactly and R as its TF32 halves, so the column is R to the last bit of
-        its low half (replaced, never cancelled: zero rows stay zero).
-
-    Inputs P, src, the slot table, gbuf; outputs P (aliased), obuf (B, n,
-    b + b / 2), ebuf (B, n, b / 2) float32, keep. r0 static or from a ref (dynamic
-    offsets)."""
-    r0, rest = _split_blk(r0, rest)
-    o_ref, e_ref, keep_ref = rest[-3:]
-    del rest  # and the aliased P
-    c0 = r0 + b + pl.program_id(1) * tn
-    refs = (p_ref, src_ref, slot_ref, g_ref, o_ref, e_ref, keep_ref)
-    args = (refs, c0, n, r0, b, bi, tn)
-    if not isinstance(r0, int):
-        pl.when(c0 < n)(lambda: _pf_patch_body(*args))
-        return
-    _pf_patch_body(*args)
-
-
-def _pf_patch_body(refs, c0, n, r0, b, bi, tn):
-    p_ref, src_ref, slot_ref, g_ref, o_ref, e_ref, keep_ref = refs
-    hb, hi = b // 2, bi // 2
-    cb = lax.broadcasted_iota(jnp.int32, (b,), 0)
-    cols = c0 + lax.broadcasted_iota(jnp.int32, (tn,), 0)
-    cvalid = cols < n
-    tile = pl.ds(c0, tn)
-    valid, hrow, row = _slots(slot_ref, r0, b)
-    srcj = plgpu.load(src_ref.at[tile], mask=cvalid, other=n - 1)
-    # [tau | w] of the next order's rows: pair s has tau in gbuf's column
-    # (s // hi) bi + s % hi and w hi columns further
-    pair = cb % hb
-    gcol = (pair // hi) * bi + pair % hi + jnp.where(cb < hb, 0, hi)
-    G = ld(g_ref, (srcj[:, None], gcol[None, :]))
-    fmask = jnp.broadcast_to(cvalid[:, None], (tn, b))
-    mst(o_ref, (tile, pl.ds(0, b)), G, mask=fmask)
-    # the displaced rows: into P, and as the columns' operand
-    R = ld(p_ref, (hrow[:, None], srcj[None, :]))  # column gather of the rows
-    R = where(valid[:, None], R, 0.0)
-    rmask = valid[:, None] & cvalid[None, :]
-    mst(p_ref, (row[:, None], cols[None, :]), R, mask=rmask)
-    wmask = jnp.broadcast_to(cvalid[:, None], (tn, hb))
-    mst(o_ref, (tile, pl.ds(b, hb)), R.T, mask=wmask)
-    hit = cols[:, None] == row[None, :]
-    hit = hit & valid[None, :]
-    sel = jnp.where(hit, 1.0, 0.0).astype(jnp.float32)
-    plgpu.store(e_ref.at[tile, pl.ds(0, hb)], sel, mask=wmask)
-    # the buffer is padded past n: every tile of it is whole
-    keep_ref[tile] = jnp.where(isum(hit, axis=1) > 0, 0.0, 1.0).astype(jnp.float32)
-
-
-def _pf_patch_launch(
-    P, src, slots, gbuf, *offset, fld, r0, b, bi, tn, pad, ncol, num_warps
-):
-    """The call of _pf_patch_kernel for one configuration (through _shared, as
-    _lu_patch_launch)."""
+def _pf_patch_launch(P, src, slots, gbuf, off, *, fld, b, tn, pad, ncol, num_warps):
+    """The call of kernels.patch.pf_patch for one configuration (through _shared,
+    as _lu_patch_launch): (P, obuf, ebuf, keep)."""
     B, n, _ = P[0].shape
     hb = b // 2
-    kern = functools.partial(_pf_patch_kernel, n=n, r0=r0, b=b, bi=bi, tn=tn)
-    gspec = pl.BlockSpec((None, n, b), lambda *idx: (idx[0], 0, 0))
-    ospec = pl.BlockSpec((None, n, b + hb), lambda *idx: (idx[0], 0, 0))
-    espec = pl.BlockSpec((None, n, hb), lambda *idx: (idx[0], 0, 0))
-    ins = [(P, _full(n)), (src, _vec(n)), (slots, _vec(n)), (gbuf, gspec)]
-    ins += [(x, _blk_spec()) for x in offset]
-    ebuf = jax.ShapeDtypeStruct((B, n, hb), jnp.float32)
-    keep = jax.ShapeDtypeStruct((B, n + pad), jnp.float32)
-    outs = [(fld.structs((B, n, n)), _full(n))]
-    outs += [(fld.structs((B, n, b + hb)), ospec)]
-    outs += [(ebuf, espec), (keep, _vec(n + pad))]
-    res = _pcall(kern, ins, outs, (B, ncol), aliases={0: 0}, num_warps=num_warps)
-    return tuple(res)
+    fresh = [outs(fld, (B, n, b + hb)), Out((B, n, hb), jnp.float32)]
+    fresh.append(Out((B, n + pad), jnp.float32))
+    args = [InOut(P), src, slots, gbuf, Aux(off), *fresh]
+    kernel = kernels("patch").pf_patch
+    consts = dict(N=n, BW=b, TN=tn, PAD=pad)
+    return tuple(_tcall(kernel, args, (B, ncol), consts, num_warps=num_warps))
 
 
-def _pf_patch_call(P, src, slots, gbuf, *, fld, blk, b, bi, tn, pad, num_warps):
-    """(P, obuf, ebuf, keep) of _pf_patch_kernel; pad: the widest tile any kernel
-    reads the mask with."""
+def _pf_patch_call(P, src, slots, gbuf, *, fld, blk, b, tn, pad, num_warps):
+    """(P, obuf, ebuf, keep) of kernels.patch.pf_patch; pad: the widest tile any
+    kernel reads the mask with."""
     ncol = blk.grid(-(-(blk.mp - b) // tn))
-    key = dict(fld=fld, r0=blk.r0, b=b, bi=bi, tn=tn, pad=pad, ncol=ncol)
-    offset = (blk.blk,) if blk.lat else ()
-    launch = _shared(_pf_patch_launch, num_warps=num_warps, **key)
-    return launch(P, src, slots, gbuf, *offset)
+    key = dict(fld=fld, b=b, tn=tn, pad=pad, ncol=ncol, num_warps=num_warps)
+    return _shared(_pf_patch_launch, **key)(P, src, slots, gbuf, blk.blk)
 
 
 def _pf_mgpu_call(
@@ -694,8 +553,9 @@ def _pf_mgpu_call(
     fresh buffer) for the swap-order panel: the Triton kernel that builds the
     operand (tn: its column tile) and moves the displaced rows inside P, then the
     Mosaic kernel on the trailing square. Returns (Q, P)."""
+    del bi  # the inner width is the kernels' own constant
     tm, tk, nbuf = layout
-    kw = dict(fld=fld, blk=blk, b=b, bi=bi, tn=tn, num_warps=num_warps)
+    kw = dict(fld=fld, blk=blk, b=b, tn=tn, num_warps=num_warps)
     P, obuf, ebuf, keep = _pf_patch_call(P, src, slots, gbuf, pad=max(tk, tn), **kw)
     lay = dict(fld=fld, blk=blk, b=b, tm=tm, tn=tk, nt=nt, nbuf=nbuf)
     return _trail_call((obuf, P), Q, aux=(ebuf, keep), **lay), P

@@ -35,13 +35,8 @@ linearly. Cost: L~^-1 by the block-recursive unit-lower inverse (N^3 / 3), one N
 sub-block GEMM for R, elementwise work and the permutation gather -- less than the
 LU-based route it replaces (LU kernels + 1.67 N^3 inverse)."""
 
-import functools
 import jax.numpy as jnp
-from jax import lax
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import triton as plgpu
-from ._field import where, dot, ld, st, mst, _pcall
-from ._common import _unit_lower_inv, _full, _vec, _tune
+from ._common import _tune
 from ._fallback import (
     _lifted_mean,
     _pair_scale,
@@ -52,90 +47,7 @@ from ._fallback import (
 )
 from ._inverse import LEAF, _bgemm, _gather_layout, _inv_unit_lower
 from ._pf import _pf_core_factors
-
-
-# ------------------------------------------------ 32x32 unit-lower leaf inverses
-def _leaf32(L_ref, r0, fld):
-    """Inverse of the unit lower-triangular 32x32 diagonal block at r0 of the packed
-    L_ref as 16x16 pieces (X10 = -X11 L10 X00; rolled substitutions, see
-    _unit_lower_inv)."""
-    s = LEAF // 2
-    L00 = ld(L_ref, (pl.ds(r0, s), pl.ds(r0, s)))
-    L10 = ld(L_ref, (pl.ds(r0 + s, s), pl.ds(r0, s)))
-    L11 = ld(L_ref, (pl.ds(r0 + s, s), pl.ds(r0 + s, s)))
-    X00 = _unit_lower_inv(L00, s, fld, rolled=True)
-    X11 = _unit_lower_inv(L11, s, fld, rolled=True)
-    X10 = -dot(X11, dot(L10, X00, "ieee"), "ieee")
-    return X00, X10, X11
-
-
-def _store_leaf(leaf_ref, t, X00, X10, X11, fld):
-    s = LEAF // 2
-    st(leaf_ref, (t, pl.ds(0, s), pl.ds(0, s)), X00)
-    st(leaf_ref, (t, pl.ds(s, s), pl.ds(0, s)), X10)
-    st(leaf_ref, (t, pl.ds(s, s), pl.ds(s, s)), X11)
-    st(leaf_ref, (t, pl.ds(0, s), pl.ds(s, s)), fld.zeros((s, s)))
-
-
-# ------------------------------------------------------------- L assembly
-def _pf_assemble_kernel(*refs, fld, N, b, nb, stacked):
-    """Row tile i (final rows [i b, (i+1) b)) of L~ and the 32x32 leaf inverse of its
-    diagonal block, from the panel buffers. Block k's pair t (local index; final
-    columns r0 + 2t for its row a, r0 + 2t + 1 for p) has tau_t in gbuf_k column
-    (t // 4) 8 + t % 4 and w_t (= -column p) in column (t // 4) 8 + 4 + t % 4, both
-    indexed by the block's compact row index idx[k N + f] of the final row f:
-
-        L~[f, r0 + 2t]     = -w_t[f] / d~_t     (f > r0 + 2t + 1)
-        L~[f, r0 + 2t + 1] = tau_t[f]           (f > r0 + 2t + 1)
-
-    with 1/d~ (pivot K and exact zeros replaced by 1) given per pair in dinv. The
-    blocks' buffers come as nb separate refs (unrolled over the blocks) or, with
-    ``stacked`` (latency mode, nb up to 256), as one (nb, N, b) ref the kernel
-    loops over."""
-    ng = 1 if stacked else nb
-    gbufs = refs[:ng]
-    idx_ref, dinv_ref = refs[ng], refs[ng + 1]
-    L_ref, leaf_ref = refs[ng + 2 :]
-    h2 = b // 2
-    i = pl.program_id(1)
-    i0 = pl.multiple_of(i * b, b)
-    cb = lax.broadcasted_iota(jnp.int32, (b,), 0)
-    rows_f = (i0 + cb)[:, None]
-    half = cb // 2  # the pair of final column c of the block
-    tcol = (half // 4) * 8 + (half & 3)
-    odd = (cb & 1) == 1
-    lcol = jnp.where(odd, tcol, tcol + 4)  # tau for the p column, w for the a column
-    one = fld.rscalar(1.0)
-
-    def block(k, gbuf, lead=()):
-        """Block k from gbuf = its (N, b) refs, or the (nb, N, b) refs with lead =
-        (k,) (one indexer: the Triton lowering takes no chained .at[] views)."""
-        r0 = k * b
-        if not isinstance(r0, int):
-            r0 = pl.multiple_of(r0, b)
-        idx_all = idx_ref[pl.ds(k * N + i0, b)]
-        val = ld(gbuf, lead + (idx_all[:, None], lcol[None, :]))
-        dinv = ld(dinv_ref, (k * h2 + half,))  # 1/d~ of each column's pair
-        fac = where(odd, one, -dinv)
-        colf = (r0 + cb)[None, :]
-        below = rows_f > jnp.where(odd, colf, colf + 1)  # strictly below the pair
-        Lt = where(below, val * fac[None, :], 0.0)
-        Lt = where(rows_f == colf, 1.0, Lt)
-        st(L_ref, (pl.ds(i0, b), pl.ds(r0, b)), Lt)
-
-    if stacked:
-
-        def body(k, carry):
-            block(k, gbufs[0], (k,))
-            return carry
-
-        lax.fori_loop(0, nb, body, 0)
-    else:
-        for k in range(nb):
-            block(k, gbufs[k])
-    # the leaf inverse re-reads the diagonal block this program stored
-    plgpu.debug_barrier()
-    _store_leaf(leaf_ref, i, *_leaf32(L_ref, i0, fld), fld)
+from ._triton import _tcall, kernels, outs
 
 
 def _pf_maps(srcs, b, N):
@@ -159,57 +71,19 @@ def _pf_maps(srcs, b, N):
 
 
 # ------------------------ adjugate assembly + P^T (.) P (2-D gather), one pass
-def _adj_perm_kernel(r_ref, w_ref, v_ref, a_ref, q_ref, out_ref, *, n, tm, tn):
-    """out[i, j] = -(a1 R + a2 (w v^T - v w^T))[q[i], q[j]] on the n x n output: the
-    adjugate formula of _fallback._pf_adj_blocks fused with the permutation (a single
-    read of R). a_ref holds (a1, a2) per matrix, q the final position of each
-    original row. A gather, so the stores are contiguous, and one program writes tm
-    whole rows, tn columns per pass of its loop: the tm rows of R it gathers from
-    are then read whole, a wide pass using most of each memory sector while it is
-    cached (H100, 0.5 GB at n = 1024: 0.45 ms, a plain copy 0.4; a program per
-    64 x 64 tile, which uses one element of each sector it reads, 1.4 ms; the
-    scatter out[g0[f], g0[c]] of contiguous reads -- one element per sector
-    *written* -- 2.9 ms)."""
-    i0 = pl.program_id(1) * tm
-    ri = lax.broadcasted_iota(jnp.int32, (tm,), 0)
-    cj = lax.broadcasted_iota(jnp.int32, (tn,), 0)
-    rows = i0 + ri
-    rvalid = rows < n
-    qi = q_ref[pl.ds(i0, tm)]
-    wi = ld(w_ref, (qi,))
-    vi = ld(v_ref, (qi,))
-    a1 = ld(a_ref, (0,))
-    a2 = ld(a_ref, (1,))
-
-    def strip(t, carry):
-        cols = t * tn + cj
-        qc = q_ref[pl.ds(t * tn, tn)]
-        tile = ld(r_ref, (qi[:, None], qc[None, :]))
-        wc = ld(w_ref, (qc,))
-        vc = ld(v_ref, (qc,))
-        rank2 = wi[:, None] * vc[None, :] - vi[:, None] * wc[None, :]
-        val = -(a1 * tile + a2 * rank2)
-        mask = rvalid[:, None] & (cols < n)[None, :]
-        mst(out_ref, (rows[:, None], cols[None, :]), val, mask=mask)
-        return carry
-
-    lax.fori_loop(0, -(-n // tn), strip, 0)
-
-
 def _adj_perm(R, w, v, a12, g0, n, fld):
     """The (B, n, n) array of the field with out[g0[f], g0[c]] = PT[f, c],
     PT = -(a1 R + a2 (w v^T - v w^T)) (the padding rows g0 >= n are dropped); R, w, v
-    as parts of (B, N, N) / (B, N), a12 the (B, 2) coefficients as parts."""
+    as parts of (B, N, N) / (B, N), a12 the (B, 2) coefficients as parts. One pass
+    (kernels.pfinv.adj_perm): the formula fused with the permutation gather."""
     B, N, _ = R[0].shape
     t = _tune(fld.kind)
     q, tm, tn = _gather_layout(g0, N, t)
-    kern = functools.partial(_adj_perm_kernel, n=n, tm=tm, tn=tn)
-    out_spec = pl.BlockSpec((None, n, n), lambda *idx: (idx[0], 0, 0))
-    outs = [(fld.structs((B, n, n)), out_spec)]
-    ins = [(R, _full(N)), (w, _vec(N)), (v, _vec(N)), (a12, _vec(2))]
-    ins.append((q, _vec(q.shape[1])))
+    consts = dict(n=n, N=N, NQ=q.shape[1], TM=tm, TN=tn)
+    args = [R, w, v, a12, q, outs(fld, (B, n, n))]
     grid = (B, -(-n // tm))
-    return _pcall(kern, ins, outs, grid, num_warps=t.pf_perm_warps)[0]
+    kernel = kernels("pfinv").adj_perm
+    return _tcall(kernel, args, grid, consts, num_warps=t.pf_perm_warps)[0]
 
 
 # ------------------------------------------------------------------ driver
@@ -235,23 +109,12 @@ def _pf_parts(S, n, fld, prec, upd_warps, adjugate, inverse=False):
     parity = jnp.sum(jnp.concatenate(pars, axis=1), axis=1) % 2
     sgnP = jnp.where(parity == 1, -1.0, 1.0).astype(fld.dtype)
     lat = n > t.latency_min_n  # as in _pf_run
-    gspec = pl.BlockSpec((None, N, b), lambda bi, i: (bi, 0, 0))
-    leaf_spec = pl.BlockSpec((None, nb, LEAF, LEAF), lambda bi, i: (bi, 0, 0, 0))
-    kern = functools.partial(
-        _pf_assemble_kernel,
-        fld=fld,
-        N=N,
-        b=b,
-        nb=nb,
-        stacked=lat,
-    )
     if lat:
         # one (B, nb, N, b) buffer the assembly kernel loops over (one N x N copy)
-        stack = tuple(jnp.stack([g[c] for g in gbufs], axis=1) for c in range(fld.k))
-        gspec = pl.BlockSpec((None, nb, N, b), lambda bi, i: (bi, 0, 0, 0))
-        g_ins = [(stack, gspec)]
+        g_arg = tuple(jnp.stack([g[c] for g in gbufs], axis=1) for c in range(fld.k))
     else:
-        g_ins = [(g, gspec) for g in gbufs]
+        g_arg = tuple(gbufs)  # the nb buffers, unrolled in the kernel
+    asm = dict(N=N, BW=b, NB=nb, STACKED=lat)
     at0 = dict(ra=0, ca=0, rb=0, cb=0, rc=0, cc=0)
     dims = dict(M=N, Nn=N, K=N, prec=prec, fld=fld)
 
@@ -260,12 +123,10 @@ def _pf_parts(S, n, fld, prec, upd_warps, adjugate, inverse=False):
         lifted)."""
         dt_ = _pair_scale(dd, K)  # d~: pivot K and exact zeros -> 1
         dinv = fld.split(1 / dt_)
-        ins = g_ins + [(idx, _vec(nb * N)), (dinv, _vec(h))]
-        outs = [
-            (fld.structs((B, N, N)), _full(N)),
-            (fld.structs((B, nb, LEAF, LEAF)), leaf_spec),
-        ]
-        L, Lleaf = _pcall(kern, ins, outs, (B, nb), num_warps=t.diag_warps)
+        args = [g_arg, idx, dinv, outs(fld, (B, N, N))]
+        args.append(outs(fld, (B, nb, LEAF, LEAF)))
+        kernel = kernels("pfinv").pf_assemble
+        L, Lleaf = _tcall(kernel, args, (B, nb), asm, num_warps=t.diag_warps)
         Y = _inv_unit_lower(L, Lleaf, prec, fld, dyn=lat)  # L~^-1
         Yj = fld.join(Y)
         # D~^-1 Y: the rows of each pair (a, p) -> (Y[p], -Y[a]) / d~

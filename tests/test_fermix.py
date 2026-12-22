@@ -1,6 +1,6 @@
 """Compact correctness tests for fermix over its four dtypes (float32, float64,
-complex64, complex128). On a CUDA GPU they exercise the Pallas/Triton kernels; on any
-other backend the very same tests cover the generic XLA fallback (which fermix selects
+complex64, complex128). On a CUDA GPU they exercise the Triton kernels; on any other
+backend the very same tests cover the generic XLA fallback (which fermix selects
 automatically, with a FermixFallbackWarning)."""
 
 import functools
@@ -22,6 +22,21 @@ dtypes = pytest.mark.parametrize("dtype", DTYPES, ids=IDS)
 complex_dtypes = pytest.mark.parametrize("dtype", DTYPES[2:], ids=IDS[2:])
 
 rng = np.random.default_rng(0)
+# a kernel launch (jax-triton's primitive) as it prints in a jaxpr
+KERNEL_CALL = "triton_kernel_call["
+
+
+def launches(program, name):
+    """True if the traced program (its text) launches the Triton kernel ``name``."""
+    return f"name={name}\n" in program
+
+
+def kernels_available():
+    """True where the Triton kernels can be launched (a usable jax-triton): the tests
+    that fake the device as a GPU to check the dispatch of the kernels need it."""
+    from fermix import _triton
+
+    return _triton.triton_error() is None
 
 
 # ------------------------------------------------------------ helpers
@@ -700,7 +715,10 @@ def test_return_inv_derivatives(n, dtype):
         ref = -invT @ W @ invT
         if plain in (slogpf, pf):  # a function of the skew part of its input
             ref = 0.5 * (ref - np.swapaxes(ref, -1, -2))
-        assert relerr(g, ref) < rt
+        # two inverses deep: the round-off grows with the condition number (1600 at
+        # n = 96; float32 on the generic path there: 0.8e-4 with jax 0.12.1, 1.2e-4
+        # with jax 0.12.2 on aarch64)
+        assert relerr(g, ref) < rt * max(1.0, n / 32)
     second = [
         (lambda b: slogdet(b, return_inv=True)[1], x, dA, inv64, 1.0),
         (lambda b: slogpf(b, return_inv=True)[1], y, dS, sinv64, 0.5),
@@ -756,11 +774,38 @@ def test_return_inv_singular_and_odd_n(n, dtype):
 
 
 # ------------------------------------------------------------ higher derivatives
+@pytest.mark.parametrize("n", [24, 96])
+@dtypes
+def test_nonfinite_member_leaves_the_others_alone(n, dtype):
+    """Every matrix of a batch is a kernel program of its own: a member with a NaN or
+    an inf must not change another member's value, gradient or inverse by one bit,
+    and nothing may fault -- the pivot search of a panel ends in a permutation
+    whatever the data (a NaN counts as the largest candidate), because the row maps
+    it writes are addresses for the kernels after it: a NaN that hands back a row
+    already used leaves a map with entries never written and stores past the
+    member's rows (an illegal memory access in the gradient of a blocked slogpf,
+    found 2026-12-21). n = 24: the single-tile kernels, n = 96: the blocked ones."""
+    gen = np.random.default_rng(23)
+    keep = [0, 2, 3, 5]
+    for f, make in ((slogdet, lambda a: a), (slogpf, skew)):
+        A = make(randn((6, n, n), dtype, gen))
+        bad = A.copy()
+        bad[1, 0, 1] = bad[1, 1, 0] = np.nan
+        bad[4, 2, 0], bad[4, 0, 2] = np.inf, -np.inf
+        loss = lambda a: jnp.real(f(a)[1]).sum()
+        for call in (f, lambda a: f(a, return_inv=True), jax.grad(loss)):
+            call = jax.jit(call)
+            clean = jax.tree.leaves(call(jnp.asarray(A)))
+            dirty = jax.tree.leaves(call(jnp.asarray(bad)))
+            for u, v in zip(clean, dirty):
+                assert np.array_equal(np.asarray(u)[keep], np.asarray(v)[keep])
+
+
 @pytest.mark.parametrize("n", [2, 4, 8, 40])
 @dtypes
 def test_second_derivatives(n, dtype):
     """Every function can be differentiated twice on every path: no jvp rule runs a
-    kernel (a Pallas kernel has no JVP: "JVP with aliasing not supported"), each takes
+    kernel (a kernel call has no JVP: jax-triton's primitive raises on it), each takes
     the inverse or the adjugate from a custom_jvp function whose own rule is written
     in its outputs. Second directional derivatives against the closed forms in 64-bit,
     with X = A^-1 dA, t1 = tr X, t2 = tr X^2 and c = 1 (det) or 1/2 (pf):
@@ -859,8 +904,10 @@ def test_small_n_is_one_kernel(monkeypatch):
     Counted in the traced program, with the device faked as a GPU."""
     from fermix import _common, api
 
+    if not kernels_available():
+        pytest.skip("needs jax-triton")
     monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
-    count = lambda f, x: str(jax.make_jaxpr(f)(x)).count("pallas_call")
+    count = lambda f, x: str(jax.make_jaxpr(f)(x)).count(KERNEL_CALL)
     for dtype, kind in ((np.float32, "f32"), (np.complex64, "c64")):
         t = _common.TUNES[_common._arch()][kind]
         for n in (6, 16, 32):
@@ -981,14 +1028,14 @@ def test_cpu_fallback_warns_and_matches(dtype):
 
 
 @dtypes
-def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
-    """The Triton of jax <= 0.9.1 cannot lower float64 dots ("Failed to compile Triton
-    kernel"), so on such a jax float64 / complex128 take the generic path on a CUDA GPU
-    with a FermixFallbackWarning -- no pallas_call anywhere in the program, forward or
-    gradient -- while float32 / complex64 keep the kernels and do not warn. det then
-    runs its "xla" mode: cuSOLVER's batched LU (not a valid factorisation of exactly
-    singular matrices), with the gradient of a batch with an exact zero pivot from
-    _lu_masked. The device is faked as a GPU, so CPU runs check the same dispatch."""
+def test_gpu_without_jax_triton_falls_back(dtype, monkeypatch):
+    """The kernels are launched through jax-triton. A CUDA GPU without a usable one
+    (not installed, or a release the launcher was not written against) takes the
+    generic path with a FermixFallbackWarning that names the reason -- no kernel call
+    anywhere in the program, forward or gradient. det then runs its "xla" mode:
+    cuSOLVER's batched LU (not a valid factorisation of exactly singular matrices),
+    with the gradient of a batch with an exact zero pivot from _lu_masked. The device
+    is faked as a GPU, so CPU runs check the same dispatch."""
     from fermix import api
 
     n = 64  # above every table's generic-by-size limit
@@ -1000,10 +1047,9 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
     S = skew(randn((3, n, n), dtype, gen))
     x, s = jnp.asarray(A), jnp.asarray(S)
     dx = jnp.asarray(randn(A.shape, dtype, gen))
-    wide = np.finfo(dtype).dtype == np.float64
+    reason = "jax-triton cannot be imported (faked by the test)"
     monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
-    monkeypatch.setattr(api, "_JAXLIB", (0, 9, 1))
-    monkeypatch.setattr(api, "_TRITON_DISTS", {"jaxlib": "0.9.1"})
+    monkeypatch.setattr(api, "triton_error", lambda: reason)
     losses = [
         (lambda a: slogdet(a)[1], x),
         (det, x),
@@ -1016,15 +1062,14 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
         warnings.simplefilter("always")
         for f, arg in losses:
             loss_grad = jax.grad(lambda a: jnp.real(f(a)).sum())
-            assert ("pallas_call" in str(jax.make_jaxpr(loss_grad)(arg))) != wide
+            assert KERNEL_CALL not in str(jax.make_jaxpr(loss_grad)(arg))
         sp, lp = map(np.asarray, slogpf(s))
         gp = grad_real_sum(lambda a: slogpf(a)[1], s)
         gd = grad_real_sum(det, x)
         primal, _ = jax.jvp(det, (x,), (dx,))
         direct = det(x)
-    old = [w for w in caught if issubclass(w.category, FermixFallbackWarning)]
-    assert bool(old) == wide
-    assert all("jaxlib 0.9.1" in str(w.message) for w in old)
+    fell = [w for w in caught if issubclass(w.category, FermixFallbackWarning)]
+    assert fell and all(reason in str(w.message) for w in fell)
     ref = [pf_ref64(m) for m in S]
     assert_sign(sp, [r[0] for r in ref], dtype, log_tol(dtype, n))
     assert np.max(np.abs(lp - [r[1] for r in ref])) < log_tol(dtype, n)
@@ -1034,6 +1079,50 @@ def test_old_jaxlib_64bit_kinds_fall_back(dtype, monkeypatch):
     assert np.all(np.isfinite(gd)) and np.all(gd[1] == 0)
     assert np.max(np.abs(gd - ref)) < rel_tol(dtype) * np.abs(ref).max()
     assert relerr(gd[0], ref[0]) < rel_tol(dtype)
+
+
+def test_assembler_rules(monkeypatch):
+    """jaxlib assembles the kernels' PTX with a ptxas it finds itself, and two things
+    follow from the one it will take (the first in its search order). The PTX
+    version: never above what the oldest candidate accepts (the CUDA 12 plugin's
+    stops at 8.8), and never above Triton's own choice. And Blackwell: from compute
+    capability 10 the kernels are refused with an assembler older than CUDA 13.1
+    (PTX 9.1) -- 12.8 / 12.9 miscompile a large kernel there and 12.9 / 13.0 fuse
+    packed multiply-adds, which breaks the bit-identity of a gradient's value with
+    the forward's (measured on an RTX PRO 6000) -- and the reason reaches the
+    fallback warning."""
+    from fermix import _triton, api
+
+    if not kernels_available():
+        pytest.skip("needs jax-triton")
+    old, new = (88, "/cuda12/bin/ptxas"), (95, "/cuda13/bin/ptxas")
+    monkeypatch.setattr(_triton, "_assemblers", lambda: [new, old])
+    assert _triton._ptx_version(90) == 88  # the oldest candidate decides
+    monkeypatch.setattr(_triton, "_assemblers", lambda: [new])
+    assert _triton._ptx_version(90) is None  # never above Triton's own
+    monkeypatch.setattr(_triton, "_assemblers", lambda: [])
+    assert _triton._ptx_version(90) is None
+    for capability, found, bad in (
+        (90, [old], False),  # Hopper: any assembler
+        (120, [old, new], True),  # the first one found is the one jaxlib takes
+        (120, [(90, "/cuda130/bin/ptxas")], True),
+        (120, [(91, "/cuda131/bin/ptxas")], False),
+        (120, [new, old], False),
+        (100, [old], True),
+        (120, [], False),  # none found: jaxlib reports that itself
+    ):
+        monkeypatch.setattr(_triton, "_capability", lambda: capability)
+        monkeypatch.setattr(_triton, "_assemblers", lambda: found)
+        reason = _triton._assembler_error() or ""
+        assert bool(reason) == bad, (capability, found)
+        if bad:
+            assert found[0][1] in reason and "CUDA 13.1" in reason
+    monkeypatch.setattr(_triton, "_capability", lambda: 120)
+    monkeypatch.setattr(_triton, "_assemblers", lambda: [old])
+    monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
+    monkeypatch.setattr(api, "triton_error", _triton._assembler_error)
+    with pytest.warns(api.FermixFallbackWarning, match="CUDA 13.1"):
+        assert not api._use_kernels(jnp.zeros((1, 64, 64), jnp.float32))
 
 
 @dtypes
@@ -1170,51 +1259,46 @@ def test_latency_mode_forward_and_grad(dtype):
 
 
 @dtypes
-def test_latency_mode_kernels_trace_on_any_backend(dtype, monkeypatch):
-    """jax checks a kernel's ref indices statically while it traces it, and jax >= 0.12
-    rejects a slice that leaves its buffer even when every access through it is
-    masked: the overhanging tiles of the latency mode failed that way for every
-    n > 1024 whose padded size is not a power of 2 (fermix 0.1.0; their rows are index
-    arrays now, _common._tile_rows). Tracing needs no GPU, so this guard runs wherever
-    the suite does: the device is faked and the latency mode forced at a small n by a
-    table override (72 -> 96 padded: a 128-row tile on the first block, fitted ones
-    after it), and the forward and the gradient program of every function must trace
-    with their kernels (the 64-bit kinds only where the kernels apply)."""
+def test_latency_mode_programs_trace_on_any_backend(dtype, monkeypatch):
+    """The programs of the latency mode trace on any backend: tracing a kernel launch
+    needs no GPU (the Triton compiler only runs when a call is lowered for CUDA), so
+    this guard of the launchers -- their operands, grids and constants, for the
+    overhanging tiles too -- runs wherever jax-triton is installed. The device is
+    faked and the latency mode forced at a small n by a table override (72 -> 96
+    padded: a 128-row tile on the first block, fitted ones after it); the forward and
+    the gradient program of every function must trace with their kernel calls."""
     import dataclasses
     from fermix import _common, api
 
+    if not kernels_available():
+        pytest.skip("needs jax-triton")
     n = 72  # above every table's generic-by-size limit
     base = _common.TUNES[_common._arch()][IDS[DTYPES.index(dtype)]]
-    wide = np.finfo(dtype).dtype == np.float64
-    kernels = not wide or api._JAXLIB >= api._F64_DOT_JAXLIB
     monkeypatch.setattr(api, "_platforms", lambda a: {"gpu"})
     _common.OVERRIDE = dataclasses.replace(base, latency_min_n=64)
     try:
         jax.clear_caches()
         x = jnp.zeros((1, n, n), dtype)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FermixFallbackWarning)
-            with_inv = [functools.partial(f, return_inv=True) for f in FUNCS]
-            for f in FUNCS + with_inv:
-                # logabs of the slog pair, the value itself for det / pf, the inverse
-                loss = lambda a: jnp.real(jax.tree.leaves(f(a))[-1]).sum()
-                for program in (f, jax.grad(loss)):
-                    traced = str(jax.make_jaxpr(program)(x))
-                    assert ("pallas_call" in traced) == kernels
+        with_inv = [functools.partial(f, return_inv=True) for f in FUNCS]
+        for f in FUNCS + with_inv:
+            # logabs of the slog pair, the value itself for det / pf, the inverse
+            loss = lambda a: jnp.real(jax.tree.leaves(f(a))[-1]).sum()
+            for program in (f, jax.grad(loss)):
+                assert KERNEL_CALL in str(jax.make_jaxpr(program)(x))
     finally:
         _common.OVERRIDE = None
         jax.clear_caches()
 
 
 def test_latency_mode_blocks_share_their_launchers():
-    """The latency mode's kernels take their block offset as an operand, so the blocks
-    of one tile class call a kernel with the same parameters; _common._per_class sends
-    those calls through one jitted function per configuration, which jax traces and
-    lowers once (at n = 2048 the Python tracing and lowering of every call's own copy
-    was most of the cold compile time). Checked on a stand-in launcher: one trace for
-    the blocks of a class, with every block's own offset in the result; a new one
-    for another class, another static keyword or another table override; and a
-    static offset (the throughput regime, where no two blocks share a kernel) is
+    """The kernels take their block offset as an operand, so the blocks of one tile
+    class of the latency mode call a kernel with the same parameters and grid;
+    _common._per_class sends those calls through one jitted function per
+    configuration, which jax traces and lowers once (a large matrix has thousands of
+    launches). Checked on a stand-in launcher: one trace for the blocks of a class,
+    with every block's own offset in the result; a new one for another class,
+    another static keyword or another table override; and outside the latency mode
+    (the throughput regime, whose grids are each block's own) the launcher is
     called directly."""
     import dataclasses
     from fermix import _common
@@ -1269,7 +1353,13 @@ def test_block128_matches_default(dtype):
     trailing GEMM as two K = 64 slices, the diagonal kernel with 4x the warps) is the
     default only above n = 2048; force it through the public ``block`` argument at a
     small n so that the suite exercises it: forward against float64, the vjp primal
-    bit-identical to the forward, the gradient against the inverse."""
+    bit-identical to the forward, the gradient against the inverse. (For complex128
+    its kernels need 162 KB of shared memory: not on a GPU with 99 KB, where no
+    table selects it either.)"""
+    from fermix import _common
+
+    if dtype == jnp.complex128 and 0 < _common._shared_kb() < 163:
+        pytest.skip("the complex128 128-column block needs 162 KB of shared memory")
     n = 300  # N = 384 with 128-blocks (three blocks, the last one padded)
     gen = np.random.default_rng(11)
     A = randn((3, n, n), dtype, gen)
@@ -1293,7 +1383,7 @@ def test_large_n_generic_dispatch(dtype):
     """Above the table's lu_generic_above_n slogdet and det run the generic
     cuSOLVER-based path (det in its "small" mode, which reruns the gradient through
     the kernels for a batch with an exact zero pivot). Forced here at a small n by a
-    table override: the dispatch contains no Pallas call, the forward matches the
+    table override: the dispatch contains no kernel call, the forward matches the
     64-bit reference, the primal under vjp equals the forward bit-for-bit, and det's
     gradient is the exact adjugate on singular members."""
     import dataclasses
@@ -1311,7 +1401,7 @@ def test_large_n_generic_dispatch(dtype):
         A[1, :, 0] = 0.0  # two zero columns: rank n-2
         A[1, :, 1] = 0.0
         x = jnp.asarray(A)
-        assert "pallas_call" not in str(jax.make_jaxpr(slogdet)(x))
+        assert KERNEL_CALL not in str(jax.make_jaxpr(slogdet)(x))
         s, l = map(np.asarray, slogdet(x))
         s64, l64 = np.linalg.slogdet(ref64(A))
         reg = [2, 3]
@@ -1375,8 +1465,8 @@ def test_mgpu_trailing_update(dtype, mode):
     try:
         jax.clear_caches()
         program = str(jax.make_jaxpr(f)(x))
-        assert "mpmd_map" in program and "_lu_patch_kernel" in program
-        assert ("_lu_gemm_kernel" in program) == (mode == "mixed")
+        assert "mpmd_map" in program and launches(program, "lu_patch")
+        assert launches(program, "lu_gemm") == (mode == "mixed")
         s, l = map(np.asarray, f(x))
         s64, l64 = np.linalg.slogdet(ref64(A[:2]))
         assert_sign(s[:2], s64, dtype, log_tol(dtype, n))
@@ -1522,7 +1612,7 @@ def test_mgpu_pf_update(dtype, mode):
     override, in the throughput regime, with the last blocks left to the Triton
     update (both row orders in one factorisation) and in the latency mode (one
     tile per panel, class grids). The rows and columns the pair rows displace are
-    written by the Mosaic kernel itself from the operand that _pf_patch_kernel
+    written by the Mosaic kernel itself from the operand that the pf_patch kernel
     builds. The forward must match the 64-bit reference, the primal under vjp
     and a vmapped forward the batched forward bit-for-bit, the gradient the inverse
     (formed from these factors by _pfinv); a member with a zero row and column
@@ -1556,8 +1646,8 @@ def test_mgpu_pf_update(dtype, mode):
         jax.clear_caches()
         program = str(jax.make_jaxpr(f)(x))
         assert "mpmd_map" in program
-        assert "_pf_patch_kernel" in program
-        assert ("_pf_update_kernel" in program) == (mode == "mixed")
+        assert launches(program, "pf_patch")
+        assert launches(program, "pf_update") == (mode == "mixed")
         s, l = map(np.asarray, f(x))
         ref = [pf_ref64(S[i]) for i in range(2)]
         assert_sign(s[:2], [r[0] for r in ref], dtype, log_tol(dtype, n))

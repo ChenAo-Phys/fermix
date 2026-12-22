@@ -1,15 +1,12 @@
-"""Shared constants and helpers for the fermix kernels (per-architecture and per-dtype
-launch parameters, row-tile layout cost model, small register-tile triangular inverses,
-block specs, input preparation and padding)."""
+"""Shared constants and helpers for the launchers of the fermix kernels
+(per-architecture and per-dtype launch parameters, row-tile layout cost model, block
+offsets and shared launchers, input preparation and padding)."""
 
 import dataclasses
 import functools
 import jax
 import jax.numpy as jnp
-from jax import lax
 from jax.custom_batching import custom_vmap
-from jax.experimental import pallas as pl
-from ._field import Field, where, vsum, recip, iszero
 
 BLOCK = 32
 INNER = 8
@@ -40,9 +37,9 @@ class Tune:
     # 76 % of slogdet's kernel time at 34 TFLOPs / 2.1 TB/s), which b = 128 halves
     lu_block_huge: int = 128
     lu_block_switch_huge: int = 2048
-    # unroll the 8 column steps of the LU inner panel (Python loop) for n up to this;
-    # above it a lax.fori_loop (smaller kernel body: +2-4 % on H200 for n >= 192, -5 %
-    # at n = 128)
+    # unroll the 8 column steps of the LU inner panel for n up to this; above it a
+    # loop in the kernel (smaller kernel body: +2-4 % on H200 for n >= 192, -5 % at
+    # n = 128)
     lu_unroll_max_n: int = 1 << 30
     # extra rows equivalent of one more register row-chunk in the LU panel step, and
     # the same for the pf pair step (more reductions per step; small tail chunks on 8
@@ -85,6 +82,10 @@ class Tune:
     lu_gemm_warps: int = 4
     lu_gemm_nt: int = 1
     lu_gemm_stages: int = 1
+    # registers per thread the trailing GEMM is compiled for (.maxnreg; 0: ptxas'
+    # choice). Its programs are bound by the memory traffic they keep in flight, so
+    # how many of them an SM holds matters more than their spills
+    lu_gemm_regs: int = 0
     # Mosaic GPU trailing update (_mgpu: TMA tile copies and warpgroup TF32 products
     # on contiguous tiles, Hopper only, float32 / complex64 with prec="tf32x3") in
     # place of the Triton GEMM for the blocks with at least lu_mgpu_min_m trailing
@@ -105,7 +106,7 @@ class Tune:
     # the same kernel as the Parlett-Reid trailing update (_pf: the swap-order
     # factorisation, whose trailing matrix stays contiguous; the head rows its
     # pivots displace, at most b / 2 per block, are written by the Mosaic kernel
-    # itself, see _mgpu._pf_patch_kernel) for the blocks with at least
+    # itself, see _kernels.patch.pf_patch) for the blocks with at least
     # pf_mgpu_min_m trailing rows; 1 << 30: never (as for the LU, the default of
     # every table but Hopper's). It shares the lu_mgpu_* tiles and slots. On a GH200 the slogpf forward gains 1.08x at
     # n = 256, 1.19x at 512, 1.26x at 1024, 1.29x at 2048 and 1.19x at 4096
@@ -162,7 +163,7 @@ class Tune:
     pf_tile_warps: int = 1
     pf_tile_inv_warps: int = 1
     # the Parlett-Reid kernels hold their tiles transposed from this tile size on
-    # (_tile._pf_tile_kernel: its reductions then run inside the threads). With
+    # (_kernels.tile.pf_tile: its reductions then run inside the threads). With
     # float32 components that pays on the 32-row tile only for the value (H200: the
     # inverse 2x, the value 1.1-1.2x; on 16 rows the value is 0.87-0.95x), with
     # float64 ones from 16 rows (inverse 1.5-1.6x, value 1.05-1.1x); 8 rows never
@@ -432,17 +433,51 @@ def _table(f32, overrides=KIND_OVERRIDES):
 # LU's from 256 rows for float32 -- level at n = 256, 1.06x at 384 -- and 128 for
 # complex64, 1.21x at n = 256; the Parlett-Reid's from 128, 1.09x at n = 256 for
 # float32). _mgpu.mgpu_layout applies them on compute capability 9 only: the kernel's
-# warpgroup products do not exist on Blackwell, which shares this table.
+# warpgroup products do not exist on Blackwell.
+# complex128: the panels of tall tiles spill, and with the code Triton 3.9 writes for
+# them the warp counts that the Pallas lowering wanted lose (GH200, 2026-12-21,
+# interleaved with the Pallas tree, ms per call): 16 warps above 512 rows instead of
+# 8 for the Parlett-Reid panel -- its panels at n = 1024, B = 64: 15.5 -> 12.7
+# (Pallas tree 12.5) -- and for the LU inner panel (8.8 -> 8.2; 7.1), and in the
+# latency mode 16 warps up to 2048-row tiles instead of 32 (the first panel at
+# n = 2048: 2.42 -> 2.28; 2.05). complex64 and float64 keep their ladders (16 warps
+# above 512 rows: LU panels at n = 1024 5.2 -> 5.6 and 4.7 -> 5.2).
 HOPPER_KIND_OVERRIDES = {
     **KIND_OVERRIDES,
     "c64": dict(KIND_OVERRIDES["c64"], lu_mgpu_min_m=128, pf_mgpu_min_m=128),
+    "c128": dict(
+        KIND_OVERRIDES["c128"],
+        panel_rows_8w=512,
+        pf_panel_rows_8w=512,
+        pf_lat_rows_16w=2048,
+    ),
 }
 
+# The A100's trailing GEMM, retuned for the kernels Triton 3.9 writes (A100-80GB,
+# 2026-12-21, interleaved with the Pallas tree; benchmark_data.md §14.5). float32:
+# the 4-tile loop with two pipeline stages, the Hopper setting -- with one tile per
+# program the new kernel took 1.23x the Pallas one's time (n = 1024, B = 256, the
+# GEMM alone: 26.0 ms vs 21.0; 12.5 with a 2-tile loop, 10.9 with this) and slogdet
+# 1.09-1.24x at n = 256-2048, now 0.66-0.97x. Not the other kinds: complex64 falls
+# off the register cliff with any tile loop (17x), and two stages for complex128
+# (slogdet 1.08 / 1.12x -> 1.02 / 1.05x at n = 512 / 1024) put its forced 128-column
+# block past the A100's 163 KB of shared memory.
+A100_GEMM_OVERRIDES = {"f32": dict(lu_gemm_nt=4, lu_gemm_stages=2)}
+
+_AMPERE = AMPERE_KIND_OVERRIDES
 TUNES = {
     # Ampere: no 128-block for the 3xTF32 kinds -- on an A100-80GB the two K = 64
     # float32 dot slices per trailing-GEMM tile hit a cliff (slogdet n = 4096 B = 32
     # 2355 ms vs 209 with 64-blocks, 2026-09-23); float64 keeps it above n = 2048
-    "ampere": _table(Tune(lu_block_switch_huge=1 << 30), AMPERE_KIND_OVERRIDES),
+    "ampere": _table(
+        Tune(lu_block_switch_huge=1 << 30),
+        {k: {**v, **A100_GEMM_OVERRIDES.get(k, {})} for k, v in _AMPERE.items()},
+    ),
+    # the parts with 99 KB of shared memory per program (see _arch): the Ampere
+    # table without the A100's GEMM retune, which is not measured there -- the
+    # settings that were timed on an RTX PRO 6000 Blackwell (0.98x of the Pallas
+    # tree's time over 64 cases)
+    "rtx": _table(Tune(lu_block_switch_huge=1 << 30), AMPERE_KIND_OVERRIDES),
     "hopper": _table(
         Tune(
             lu_block_switch=128,
@@ -466,20 +501,52 @@ TUNES = {
 OVERRIDE: Tune | None = None
 
 
+def _cc():
+    """Compute capability (major, minor) of the default device ((9, 0): Hopper),
+    (0, 0) without a CUDA GPU."""
+    try:
+        major, minor = str(jax.devices()[0].compute_capability).split(".")[:2]
+        return int(major), int(minor)
+    except Exception:
+        return 0, 0
+
+
 def _cc_major():
     """Major compute capability of the default device (9: Hopper), 0 without a CUDA
     GPU."""
-    try:
-        cc = jax.devices()[0].compute_capability
-        return int(str(cc).split(".")[0])
-    except Exception:
-        return 0
+    return _cc()[0]
+
+
+# CUDA's limit on the shared memory of one program, in KB, per compute capability
+_SHARED_KB = {(7, 0): 96, (7, 2): 96, (7, 5): 64, (8, 0): 163, (8, 6): 99, (8, 7): 163}
+_SHARED_KB.update({(8, 9): 99, (9, 0): 227, (10, 0): 227, (10, 3): 227})
+_SHARED_KB.update({(12, 0): 99, (12, 1): 99})
+
+
+def _shared_kb():
+    """Shared memory one program may use on the default device, in KB (0 without a
+    CUDA GPU): 227 on Hopper and the data-centre Blackwell parts, 163 on an A100, 99
+    on the RTX-class parts of every generation -- an RTX PRO 6000 Blackwell (compute
+    capability 12.0) included. A capability not in the table counts as 99."""
+    cc = _cc()
+    return 0 if cc[0] == 0 else _SHARED_KB.get(cc, 99 if cc[0] >= 8 else 48)
 
 
 def _arch():
-    """'hopper' for compute capability >= 9 (H100 / H200, and newer parts until they
-    get their own table), 'ampere' for anything else (A100 and older, non-GPU)."""
-    return "hopper" if _cc_major() >= 9 else "ampere"
+    """The launch table of the default device, by the shared memory a program has
+    there: 'hopper' with 227 KB (H100 / H200; the data-centre Blackwell parts until
+    they get their own table), 'ampere' with 163 KB (A100) and without a GPU (the
+    dispatch limits of the generic path), 'rtx' with 99 KB (the RTX-class parts of
+    every generation, compute capability 12 included). The Hopper table's complex
+    and 128-column trailing-GEMM tiles need 112-208 KB; every default-path kernel
+    of the 'rtx' table fits 99 KB (largest: 96 KB, the complex128 trailing GEMM;
+    lowered for compute capability 12.0, n = 64-2304, 2026-12-21). What does not
+    fit there is the 128-column block forced on complex128 (``block=128``:
+    162 KB), which no table selects."""
+    kb = _shared_kb()
+    if kb >= 227:
+        return "hopper"
+    return "rtx" if 0 < kb < 163 else "ampere"
 
 
 def _tune(kind="f32"):
@@ -541,7 +608,7 @@ def _layout(m, r0, per_chunk, max_chunk=1 << 30, split_above=0):
 
 def isum(x, axis=None):
     """Integer sum kept in int32 (jnp.sum of int32 / bool is int64 under
-    jax_enable_x64, which breaks fori_loop carries and index arithmetic in kernels)."""
+    jax_enable_x64)."""
     return jnp.sum(x, axis=axis, dtype=jnp.int32)
 
 
@@ -563,73 +630,6 @@ def batch_any(x):
 def _batch_any_vmap(axis_size, in_batched, x):
     del axis_size, in_batched
     return jnp.any(x), False
-
-
-def _argmax_chunks(cands, offs):
-    """Global (first-occurrence) argmax over a list of 1-D candidate vectors with row
-    offsets."""
-    # lax.argmax with an explicit int32 index type: jnp.argmax yields int64 under
-    # jax_enable_x64, which the Triton lowering rejects
-    best_v = jnp.max(cands[0], axis=0)
-    best_p = lax.argmax(cands[0], 0, jnp.int32) + offs[0]
-    for c, off in zip(cands[1:], offs[1:]):
-        mv = jnp.max(c, axis=0)
-        ip = lax.argmax(c, 0, jnp.int32) + off
-        best_p = lax.select(mv > best_v, ip, best_p)
-        best_v = jnp.maximum(mv, best_v)
-    return best_p
-
-
-def _unit_lower_inv(L, bsz, fld, rolled=False):
-    """Inverse of the unit lower-triangular bsz x bsz register tile L (strict lower part
-    used) by forward substitution; ``rolled`` runs the bsz - 1 steps as a lax.fori_loop
-    (same arithmetic, a 15x smaller kernel body at bsz = 16: the diagonal kernel's
-    compile time)."""
-    ib = lax.broadcasted_iota(jnp.int32, (bsz, bsz), 0)
-    jb = lax.broadcasted_iota(jnp.int32, (bsz, bsz), 1)
-    Ls = where(ib > jb, L, 0.0)
-    X = fld.eye(bsz)
-
-    def step(i, X):
-        lrow = vsum(where(ib == i, Ls, 0.0), axis=0)
-        acc = vsum(lrow[:, None] * X, axis=0)
-        return where(ib == i, X - acc[None, :], X)
-
-    if rolled:
-        return lax.fori_loop(1, bsz, step, X)
-    for i in range(1, bsz):
-        X = step(i, X)
-    return X
-
-
-def _upper_inv(U, bsz, fld):
-    """Inverse of an upper-triangular bsz x bsz register tile by back substitution (zero
-    diagonal entries -> 1); the steps run as a lax.fori_loop (as _unit_lower_inv with
-    ``rolled``)."""
-    ib = lax.broadcasted_iota(jnp.int32, (bsz, bsz), 0)
-    jb = lax.broadcasted_iota(jnp.int32, (bsz, bsz), 1)
-    ci = lax.broadcasted_iota(jnp.int32, (bsz,), 0)
-    Us = where(ib <= jb, U, 0.0)
-    d = vsum(where(ib == jb, U, 0.0), axis=1)
-    d = where(iszero(d), 1.0, d)
-    X = fld.zeros((bsz, bsz))
-
-    def step(i, X):
-        urow = vsum(where(ib == i, Us, 0.0), axis=0)
-        acc = vsum(urow[:, None] * X, axis=0)
-        di = vsum(where(ci == i, d, 0.0))
-        row = (where(ci == i, 1.0, 0.0) - acc) * recip(di)
-        return where(ib == i, row[None, :], X)
-
-    return lax.fori_loop(0, bsz, lambda t, X: step(bsz - 1 - t, X), X)
-
-
-def _full(n):
-    return pl.BlockSpec((None, n, n), lambda *idx: (idx[0], 0, 0))
-
-
-def _vec(n):
-    return pl.BlockSpec((None, n), lambda *idx: (idx[0], 0))
 
 
 def _embed(A, n, pad_block, fld, b=BLOCK):
@@ -658,19 +658,20 @@ def _lat_layout(m, r0, N):
     return ((max(N - mp, 0), mp),)
 
 
-def _tile_rows(start, h, n):
-    """Ref index of the rows [start, start + h) of a panel tile in an n-row buffer: a
-    slice, or -- for a latency-mode tile overhanging the matrix (_lat_layout) -- the
-    same rows as an int32 index array. Both give the same pointers and the kernels
-    mask every access past n either way, but jax >= 0.12 rejects a slice that is
-    statically out of bounds at trace time, masked or not (up to 0.11 its check
-    skipped the slices starting at row 0, which the overhanging tiles do). An index
-    array is not a drop-in slice in every position: array-indexed axes lead the
-    indexed shape, so an index with a slice *before* the array needs both axes
-    spelled out as arrays (as _pf_panel_kernel does for gbufT)."""
-    if start + h > n:
-        return start + lax.broadcasted_iota(jnp.int32, (h,), 0)
-    return pl.ds(start, h)
+def _panel_layout(m, r0, N, lat, per_chunk, max_chunk=1 << 30, split_above=0):
+    """The register chunks of a panel with m = N - r0 active rows, as the kernels take
+    them: (layout, dead) with layout = ((first row, height), ...) in the matrix and
+    dead = whether a chunk can hold rows above r0 (finished rows: its stores are
+    masked). Latency mode: the one tile of the size class (_lat_layout); otherwise
+    the chunks of the cost model (_layout). A chunk's rows are constants of its
+    kernel, so two blocks share a compiled panel kernel exactly when their chunks
+    coincide: all the blocks that pad their rows to one tile of the same height
+    do (the tile ends at row N), whatever their r0."""
+    if lat:
+        return _lat_layout(m, r0, N), (True,)
+    rel = _layout(m, r0, per_chunk, max_chunk, split_above)
+    layout = tuple((r0 + off, h) for off, h in rel)
+    return layout, tuple(off < 0 for off, _ in rel)
 
 
 def _lat_warps(mp, t, pf=False):
@@ -695,44 +696,33 @@ def _grid_class(x):
     return -(-x // unit) * unit
 
 
-def _blk_spec():
-    """BlockSpec of the (1,) int32 block-offset input of a latency-mode kernel."""
-    return pl.BlockSpec((1,), lambda *idx: (0,))
-
-
-def _split_blk(r0, rest):
-    """Static r0: return it and ``rest`` unchanged. Dynamic (r0 is None): the first
-    ref of ``rest`` holds the block offset; read it (hinted as a multiple of the inner
-    width, the finest granularity of any block offset)."""
-    if r0 is not None:
-        return r0, rest
-    r0 = pl.multiple_of(rest[0][0], INNER)
-    return r0, rest[1:]
-
-
 class _Blk:
-    """The block offset of one call: ``r0`` static (an int; ``blk`` None) in the
-    throughput regime, or ``r0`` None with ``blk`` = the (1,) int32 array holding it
-    and ``m`` = the tile class the grids are sized for (latency mode: kernels differ
-    only in their operands, so XLA compiles one per class). In the latency mode r0
-    is given as an int or as that array (_per_class)."""
+    """The block of one kernel call. The kernels read their block offset from an
+    int32 operand, ``blk`` (shape (1,); (2,) with a panel index, see ``panel``), so
+    the blocks of a matrix differ in an operand only and share a compiled kernel
+    wherever their tiles agree. ``lat``: the latency mode, where also the grids are
+    sized for a tile class ``mp`` (rounded, the empty programs return) and the
+    calls of one class are traced and lowered once (_per_class); otherwise ``mp``
+    is n - r0 and the grids are exact. r0 is given as an int or, in the latency
+    mode, also as that operand. ``r0``: the int outside the latency mode, else
+    None (the Mosaic kernel takes a static offset where it has one)."""
 
     def __init__(self, r0, lat, mp):
         self.lat = lat
         self.r0 = None if lat else r0
-        self.blk = None
-        if lat:
-            self.blk = jnp.full((1,), r0, jnp.int32) if isinstance(r0, int) else r0
+        self.blk = jnp.full((1,), r0, jnp.int32) if isinstance(r0, int) else r0
         self.mp = mp  # rows of the panel tile (latency mode) or n - r0
-
-    def ins(self):
-        """The extra kernel input of the latency mode (appended after the regular
-        inputs, before the outputs)."""
-        return [(self.blk, _blk_spec())] if self.lat else []
 
     def grid(self, x):
         """A grid axis of x programs, rounded to its class in the latency mode."""
         return _grid_class(x) if self.lat else x
+
+    def panel(self, i):
+        """This block for its inner panel i: the offset operand becomes (r0, i), so
+        the panels of a block (and, in the latency mode, their traced launchers)
+        differ in an operand only."""
+        both = jnp.concatenate([self.blk, jnp.full((1,), i, jnp.int32)])
+        return _Blk(both, self.lat, self.mp)
 
 
 @functools.lru_cache(maxsize=None)
@@ -744,13 +734,14 @@ def _jitted(fn, static, tune):
 def _shared(fn, **static):
     """``fn(*arrays, **static)`` as a jitted function, one function object per
     configuration (fn, its static keywords -- hashable -- and the table override in
-    force, which a launcher may read). The kernels of the latency mode take their
-    block offsets as operands, so the blocks of one tile and grid class call a
+    force, which a launcher may read). The kernels take their block offsets as
+    operands, so the blocks of one tile and grid class of the latency mode call a
     kernel with the same parameters, grid and shapes; as calls of one jitted
     function they are traced and lowered once -- jax keys its jaxpr and lowering
-    caches by the function object -- where every call used to trace its kernel and
-    lower its own copy (35-50 ms per pallas_call, most of the cold compile time at
-    large n). XLA inlines the calls, so the compiled program is the same."""
+    caches by the function object -- instead of once per block (a lowering
+    serialises the compiled kernel into the call: a few ms and tens of KB each,
+    for the thousands of launches of a large matrix). XLA inlines the calls, so
+    the compiled program is the same."""
     return _jitted(fn, tuple(sorted(static.items())), OVERRIDE)
 
 
@@ -759,11 +750,11 @@ def _dyn_launch(off, *arrays, call, mp, **static):
 
 
 def _per_class(call):
-    """Decorator of a kernel launcher ``call(*arrays, blk=, **static)``: with a
-    dynamic block offset (blk.lat) the call goes through the jitted function that
-    all blocks of its class share (_shared: the offset becomes an argument, the
-    class blk.mp and the static keywords the configuration); a static offset is
-    part of the kernel, which no other block can share, and is called directly."""
+    """Decorator of a kernel launcher ``call(*arrays, blk=, **static)``: in the
+    latency mode (blk.lat) the call goes through the jitted function that all
+    blocks of its class share (_shared: the offset operand becomes an argument, the
+    class blk.mp and the static keywords the configuration); otherwise the grid is
+    the block's own and the launcher is called directly."""
 
     @functools.wraps(call)
     def launch(*arrays, blk, **static):
@@ -834,28 +825,23 @@ __all__ = [
     "REGS",
     "KIND_OVERRIDES",
     "AMPERE_KIND_OVERRIDES",
+    "A100_GEMM_OVERRIDES",
     "HOPPER_KIND_OVERRIDES",
-    "Field",
+    "_cc",
     "_cc_major",
+    "_shared_kb",
     "_arch",
     "_tune",
     "_next_pow2",
     "_layout",
     "_lat_layout",
-    "_tile_rows",
+    "_panel_layout",
     "_lat_warps",
     "_grid_class",
     "_Blk",
-    "_blk_spec",
-    "_split_blk",
     "_shared",
     "_per_class",
     "isum",
-    "_argmax_chunks",
-    "_unit_lower_inv",
-    "_upper_inv",
-    "_full",
-    "_vec",
     "_embed",
     "_panel_warps",
     "_lu_block",
